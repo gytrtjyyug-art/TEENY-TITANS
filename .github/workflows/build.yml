@@ -1,0 +1,77 @@
+name: Build mod
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Baixar o APK original (release "base")
+        run: gh release download base -p game.apk
+
+      - name: Android SDK (build-tools e plataforma 28)
+        run: |
+          SDK=$HOME/android
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root=$SDK "platforms;android-28" "build-tools;34.0.0"
+          echo "BT=$SDK/build-tools/34.0.0" >> $GITHUB_ENV
+          echo "AJ=$SDK/platforms/android-28/android.jar" >> $GITHUB_ENV
+
+      - name: Apktool
+        run: |
+          curl -L -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v3.0.2/apktool_3.0.2.jar
+          echo "eee4669a704a14e0623407e6701b0b91887e61e1e4049cb7a82833e14ae8b5fd  apktool.jar" | sha256sum -c
+
+      - name: Compilar o botão
+        run: |
+          mkdir out
+          javac --release 8 -cp "$AJ" -d out SaveButton.java
+          jar cf mod.jar -C out .
+          "$BT/d8" mod.jar --lib "$AJ" --min-api 21 --output dexout
+
+      - name: Descompilar e injetar o botão
+        run: |
+          java -jar apktool.jar d game.apk -o tt
+          python3 patch_smali.py tt
+
+      - name: Recompilar e adicionar o dex do botão
+        run: |
+          java -jar apktool.jar b tt -o mod.apk
+          if unzip -l mod.apk | grep -q classes2.dex; then
+            echo "classes2.dex já existe no APK"; exit 1
+          fi
+          cp dexout/classes.dex classes2.dex
+          zip -q mod.apk classes2.dex
+
+      - name: Chave de assinatura (criada uma vez e guardada na release "base")
+        run: |
+          if gh release download base -p my.jks 2>/dev/null; then
+            echo "Chave encontrada"
+          else
+            keytool -genkey -keystore my.jks -alias k -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android123 -keypass android123 -dname "CN=mod"
+            gh release upload base my.jks
+          fi
+
+      - name: Alinhar e assinar
+        run: |
+          "$BT/zipalign" -p 4 mod.apk aligned.apk
+          "$BT/apksigner" sign --ks my.jks --ks-pass pass:android123 --key-pass pass:android123 \
+            --out TT-save-mod.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TT-save-mod
+          path: TT-save-mod.apk
