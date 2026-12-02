@@ -2,6 +2,7 @@ name: Build mod
 
 on:
   workflow_dispatch:
+  push:
 
 permissions:
   contents: write
@@ -55,23 +56,4 @@ jobs:
           cp dexout/classes.dex classes2.dex
           zip -q mod.apk classes2.dex
 
-      - name: Chave de assinatura (criada uma vez e guardada na release "base")
-        run: |
-          if gh release download base -p my.jks 2>/dev/null; then
-            echo "Chave encontrada"
-          else
-            keytool -genkey -keystore my.jks -alias k -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass android123 -keypass android123 -dname "CN=mod"
-            gh release upload base my.jks
-          fi
-
-      - name: Alinhar e assinar
-        run: |
-          "$BT/zipalign" -p 4 mod.apk aligned.apk
-          "$BT/apksigner" sign --ks my.jks --ks-pass pass:android123 --key-pass pass:android123 \
-            --out TT-save-mod.apk aligned.apk
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: TT-save-mod
-          path: TT-save-mod.apk
+      - name:
