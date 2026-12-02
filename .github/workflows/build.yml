@@ -37,7 +37,7 @@ jobs:
 
       - name: Compilar o botão
         run: |
-          mkdir out
+          mkdir out dexout
           javac --release 8 -cp "$AJ" -d out SaveButton.java
           jar cf mod.jar -C out .
           "$BT/d8" mod.jar --lib "$AJ" --min-api 21 --output dexout
