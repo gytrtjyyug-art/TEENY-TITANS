@@ -2,7 +2,10 @@ package com.ttmod;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -410,13 +413,15 @@ public class SaveButton {
         return (List<?>) get.invoke(am, a.getPackageName(), 0, 4);
     }
 
+    private static boolean diagShown;
+
     // Avisa ao abrir quando o jogo anterior terminou por falha, memoria ou travamento.
-    private static void exitToast(Activity a) {
+    // Se foi uma falha nativa (sinal 11), abre o Diagnostico sozinho: o jogo pode fechar em segundos.
+    private static void exitToast(final Activity a) {
         // Grava o relatorio a cada abertura (em segundo plano), mesmo que o jogo feche logo depois.
-        final Activity act0 = a;
         new Thread(new Runnable() {
             public void run() {
-                writeText(new File(diagBase(act0), "diagnostico.txt"), report(act0));
+                writeText(new File(diagBase(a), "diagnostico.txt"), report(a));
             }
         }).start();
         if (Build.VERSION.SDK_INT < 30) return;
@@ -425,8 +430,19 @@ public class SaveButton {
             if (list == null || list.isEmpty()) return;
             Object o = list.get(0);
             int reason = (Integer) o.getClass().getMethod("getReason").invoke(o);
-            if (reason == 3 || reason == 4 || reason == 5 || reason == 6 || reason == 7) {
+            int status = (Integer) o.getClass().getMethod("getStatus").invoke(o);
+            if (reason == 2 || reason == 3 || reason == 4 || reason == 5 || reason == 6 || reason == 7) {
                 toast(a, "Ultimo fechamento: " + reasonName(reason) + ". Veja em M > Diagnostico.");
+            }
+            if ((reason == 2 && status == 11) || reason == 4 || reason == 5) {
+                if (!diagShown) {
+                    diagShown = true;
+                    H.postDelayed(new Runnable() {
+                        public void run() {
+                            showDiag(a);
+                        }
+                    }, 1200);
+                }
             }
         } catch (Throwable ignore) {
         }
@@ -471,7 +487,7 @@ public class SaveButton {
         }
     }
 
-    // Ultimas linhas do log (somente deste app) da execucao anterior: ajuda a achar a causa da falha.
+    // Resumo do log (somente deste app) da execucao anterior: quem estava ativo e as ultimas linhas.
     private static String logTail() {
         try {
             Process pr = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-v", "threadtime", "-t", "6000" });
@@ -484,20 +500,60 @@ public class SaveButton {
                 String[] parts = line.trim().split("\\s+", 6);
                 if (parts.length < 6) continue;
                 if (parts[2].equals(me)) continue;
-                rows.add(new String[] { parts[2], line });
+                rows.add(new String[] { parts[2], line, parts[5] });
                 lastPid = parts[2];
             }
             r.close();
             pr.destroy();
             if (lastPid == null) return "(sem registros de execucoes anteriores)\n";
-            java.util.ArrayList<String> mine = new java.util.ArrayList<String>();
+            java.util.ArrayList<String[]> mine = new java.util.ArrayList<String[]>();
             for (int i = 0; i < rows.size(); i++) {
-                if (rows.get(i)[0].equals(lastPid)) mine.add(rows.get(i)[1]);
+                if (rows.get(i)[0].equals(lastPid)) mine.add(rows.get(i));
             }
-            StringBuilder sb = new StringBuilder("PID " + lastPid + ":\n");
-            for (int i = Math.max(0, mine.size() - 40); i < mine.size(); i++) {
-                String s = mine.get(i);
-                sb.append(s.length() > 180 ? s.substring(0, 180) : s).append("\n");
+            StringBuilder sb = new StringBuilder("PID " + lastPid + " (" + mine.size() + " linhas)\n");
+
+            // 1) componentes mais ativos nas ultimas 150 linhas
+            java.util.HashMap<String, Integer> counts = new java.util.HashMap<String, Integer>();
+            for (int i = Math.max(0, mine.size() - 150); i < mine.size(); i++) {
+                String rest = mine.get(i)[2];
+                int c = rest.indexOf(':');
+                String tag = (c > 0 ? rest.substring(0, c) : rest).trim();
+                Integer n = counts.get(tag);
+                counts.put(tag, n == null ? 1 : n + 1);
+            }
+            java.util.ArrayList<java.util.Map.Entry<String, Integer>> es =
+                    new java.util.ArrayList<java.util.Map.Entry<String, Integer>>(counts.entrySet());
+            java.util.Collections.sort(es, new java.util.Comparator<java.util.Map.Entry<String, Integer>>() {
+                public int compare(java.util.Map.Entry<String, Integer> x, java.util.Map.Entry<String, Integer> y) {
+                    return y.getValue() - x.getValue();
+                }
+            });
+            sb.append("Mais ativos no fim: ");
+            for (int i = 0; i < es.size() && i < 8; i++) {
+                sb.append(es.get(i).getKey()).append(" x").append(es.get(i).getValue()).append("  ");
+            }
+            sb.append("\n");
+
+            // 2) linhas-chave de falha (ultimas 600 linhas)
+            sb.append("Linhas-chave:\n");
+            int found = 0;
+            for (int i = Math.max(0, mine.size() - 600); i < mine.size() && found < 14; i++) {
+                String s = mine.get(i)[1];
+                if (s.contains("Fatal signal") || s.contains("SIGSEGV") || s.contains("signal 11")
+                        || s.contains("backtrace") || s.contains("AndroidRuntime") || s.contains("FATAL")
+                        || s.contains("libunity") || s.contains("libil2cpp") || s.contains("abort")
+                        || s.contains("Abort") || s.contains("tombstone") || s.contains("Crash")) {
+                    sb.append(s.length() > 170 ? s.substring(0, 170) : s).append("\n");
+                    found++;
+                }
+            }
+            if (found == 0) sb.append("  (nenhuma)\n");
+
+            // 3) ultimas linhas
+            sb.append("Ultimas linhas:\n");
+            for (int i = Math.max(0, mine.size() - 12); i < mine.size(); i++) {
+                String s = mine.get(i)[1];
+                sb.append(s.length() > 170 ? s.substring(0, 170) : s).append("\n");
             }
             return sb.toString();
         } catch (Throwable e) {
@@ -545,8 +601,8 @@ public class SaveButton {
         return sb.toString();
     }
 
-    private static void showDiag(Activity a) {
-        String text = report(a);
+    private static void showDiag(final Activity a) {
+        final String text = report(a);
         writeText(new File(diagBase(a), "diagnostico.txt"), text);
         TextView tv = new TextView(a);
         tv.setText(text);
@@ -556,6 +612,17 @@ public class SaveButton {
         ScrollView sv = new ScrollView(a);
         sv.addView(tv);
         new AlertDialog.Builder(a).setTitle("Diagnostico").setView(sv)
+                .setNeutralButton("Copiar", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
+                            cm.setPrimaryClip(ClipData.newPlainText("diagnostico", text));
+                            toast(a, "Diagnostico copiado");
+                        } catch (Throwable e) {
+                            toast(a, "Nao consegui copiar: " + e);
+                        }
+                    }
+                })
                 .setPositiveButton("Fechar", null).show();
     }
 
