@@ -1,6 +1,7 @@
 package com.ttmod;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -22,14 +23,23 @@ import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Mod menu: botao redondo arrastavel ("M") que abre um painel com:
@@ -37,6 +47,7 @@ import java.io.OutputStream;
  *  - Desempenho sustentado
  *  - Pular dialogos (toques automaticos no centro da tela)
  *  - Salvar / Carregar save
+ *  - Diagnostico: mostra por que o jogo fechou da ultima vez (Android 11 ou mais novo)
  */
 public class SaveButton {
     private static final String BACKUP = "save_backup";
@@ -61,6 +72,7 @@ public class SaveButton {
 
     public static void install(final Activity a) {
         act = a;
+        installCrashLogger(a);
         a.runOnUiThread(new Runnable() {
             public void run() {
                 build(a);
@@ -106,6 +118,16 @@ public class SaveButton {
         row.addView(actionButton(a, "Salvar", true));
         row.addView(actionButton(a, "Carregar", false));
         p.addView(row);
+
+        Button diag = new Button(a);
+        diag.setText("Diagnostico");
+        diag.setTextSize(13f);
+        diag.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                showDiag(a);
+            }
+        });
+        p.addView(diag);
 
         p.setVisibility(View.GONE);
         panel = p;
@@ -168,6 +190,7 @@ public class SaveButton {
 
         apply60(a, sp.getBoolean("hz60", true));
         applyPerf(a, sp.getBoolean("perf", false));
+        exitToast(a);
     }
 
     private static Switch prefSwitch(final Activity a, final SharedPreferences sp, String text,
@@ -302,10 +325,205 @@ public class SaveButton {
         e.recycle();
     }
 
+    // ------------------------------------------------------------- diagnostico
+
+    private static File diagBase(Activity a) {
+        File base = a.getExternalFilesDir(null);
+        return base != null ? base : a.getFilesDir();
+    }
+
+    private static void writeText(File f, String text) {
+        try {
+            OutputStream out = new FileOutputStream(f);
+            try {
+                out.write(text.getBytes("UTF-8"));
+            } finally {
+                out.close();
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static String readText(File f) {
+        try {
+            if (!f.exists()) return "";
+            InputStream in = new FileInputStream(f);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            try {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            } finally {
+                in.close();
+            }
+            return bo.toString("UTF-8");
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    // Guarda o erro Java que derrubou o jogo (falhas nativas nao passam por aqui).
+    private static void installCrashLogger(final Activity a) {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    StringWriter sw = new StringWriter();
+                    e.printStackTrace(new PrintWriter(sw));
+                    String when = new SimpleDateFormat("dd/MM HH:mm:ss", Locale.US).format(new Date());
+                    writeText(new File(diagBase(a), "crash_java.txt"),
+                            when + " thread=" + t.getName() + "\n" + sw.toString());
+                } catch (Throwable ignore) {
+                }
+                if (prev != null) prev.uncaughtException(t, e);
+            }
+        });
+    }
+
+    private static String reasonName(int r) {
+        switch (r) {
+            case 1: return "EXIT_SELF (o proprio jogo se fechou)";
+            case 2: return "SIGNALED (processo morto por sinal)";
+            case 3: return "LOW_MEMORY (Android fechou por falta de memoria)";
+            case 4: return "CRASH (erro Java)";
+            case 5: return "CRASH_NATIVE (falha no codigo nativo do jogo)";
+            case 6: return "ANR (jogo travou e o Android fechou)";
+            case 7: return "INITIALIZATION_FAILURE";
+            case 8: return "PERMISSION_CHANGE";
+            case 9: return "EXCESSIVE_RESOURCE_USAGE";
+            case 10: return "USER_REQUESTED";
+            case 11: return "USER_STOPPED";
+            case 12: return "DEPENDENCY_DIED";
+            case 13: return "OTHER";
+            case 14: return "FREEZER";
+            case 15: return "PACKAGE_STATE_CHANGE";
+            case 16: return "PACKAGE_UPDATED";
+            default: return "UNKNOWN (" + r + ")";
+        }
+    }
+
+    // Lista dos ultimos fechamentos (Android 11+), pela API ApplicationExitInfo.
+    private static List<?> exitList(Activity a) throws Exception {
+        Object am = a.getSystemService(Context.ACTIVITY_SERVICE);
+        Method get = am.getClass().getMethod("getHistoricalProcessExitReasons",
+                String.class, int.class, int.class);
+        return (List<?>) get.invoke(am, a.getPackageName(), 0, 4);
+    }
+
+    // Avisa ao abrir quando o jogo anterior terminou por falha, memoria ou travamento.
+    private static void exitToast(Activity a) {
+        // Grava o relatorio a cada abertura, mesmo que o jogo feche logo depois.
+        writeText(new File(diagBase(a), "diagnostico.txt"), report(a));
+        if (Build.VERSION.SDK_INT < 30) return;
+        try {
+            List<?> list = exitList(a);
+            if (list == null || list.isEmpty()) return;
+            Object o = list.get(0);
+            int reason = (Integer) o.getClass().getMethod("getReason").invoke(o);
+            if (reason == 3 || reason == 4 || reason == 5 || reason == 6 || reason == 7) {
+                toast(a, "Ultimo fechamento: " + reasonName(reason) + ". Veja em M > Diagnostico.");
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static String traceHint(Object info) {
+        try {
+            InputStream in = (InputStream) info.getClass().getMethod("getTraceInputStream").invoke(info);
+            if (in == null) return "";
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0 && total < 400000) {
+                bo.write(buf, 0, n);
+                total += n;
+            }
+            in.close();
+            byte[] data = bo.toByteArray();
+            StringBuilder out = new StringBuilder();
+            StringBuilder run = new StringBuilder();
+            int lines = 0;
+            for (int i = 0; i <= data.length && lines < 30; i++) {
+                int ch = i < data.length ? (data[i] & 0xff) : 0;
+                if (ch >= 32 && ch < 127) {
+                    run.append((char) ch);
+                } else {
+                    if (run.length() >= 8) {
+                        String s = run.toString();
+                        if (s.contains(".so") || s.contains("SIG") || s.contains("signal")
+                                || s.contains("abort") || s.contains("Abort") || s.contains("Fatal")) {
+                            out.append("  ").append(s.length() > 150 ? s.substring(0, 150) : s).append("\n");
+                            lines++;
+                        }
+                    }
+                    run.setLength(0);
+                }
+            }
+            return out.length() == 0 ? "" : "Rastro:\n" + out;
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static String report(Activity a) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT)
+                .append(")\n").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n\n");
+        if (Build.VERSION.SDK_INT < 30) {
+            sb.append("Este Android nao guarda o historico de fechamentos.\n");
+        } else {
+            try {
+                List<?> list = exitList(a);
+                if (list == null || list.isEmpty()) {
+                    sb.append("Nenhum fechamento registrado ainda.\n");
+                } else {
+                    SimpleDateFormat f = new SimpleDateFormat("dd/MM HH:mm:ss", Locale.US);
+                    for (int i = 0; i < list.size(); i++) {
+                        Object o = list.get(i);
+                        Class<?> c = o.getClass();
+                        int reason = (Integer) c.getMethod("getReason").invoke(o);
+                        long ts = (Long) c.getMethod("getTimestamp").invoke(o);
+                        long rss = (Long) c.getMethod("getRss").invoke(o);
+                        int status = (Integer) c.getMethod("getStatus").invoke(o);
+                        Object desc = c.getMethod("getDescription").invoke(o);
+                        sb.append(f.format(new Date(ts))).append("  ").append(reasonName(reason)).append("\n");
+                        sb.append("  status=").append(status).append("  memoria=").append(rss / 1024).append(" MB\n");
+                        if (desc != null) sb.append("  ").append(desc).append("\n");
+                        if (i == 0 && (reason == 5 || reason == 6)) sb.append(traceHint(o));
+                        sb.append("\n");
+                    }
+                }
+            } catch (Throwable e) {
+                sb.append("Erro ao ler o historico: ").append(e).append("\n");
+            }
+        }
+        String java = readText(new File(diagBase(a), "crash_java.txt"));
+        if (java.length() > 0) {
+            sb.append("\nUltimo erro Java:\n").append(java.length() > 1500 ? java.substring(0, 1500) : java);
+        }
+        return sb.toString();
+    }
+
+    private static void showDiag(Activity a) {
+        String text = report(a);
+        writeText(new File(diagBase(a), "diagnostico.txt"), text);
+        TextView tv = new TextView(a);
+        tv.setText(text);
+        tv.setTextSize(11f);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(a, 16), dp(a, 8), dp(a, 16), dp(a, 8));
+        ScrollView sv = new ScrollView(a);
+        sv.addView(tv);
+        new AlertDialog.Builder(a).setTitle("Diagnostico").setView(sv)
+                .setPositiveButton("Fechar", null).show();
+    }
+
     // ------------------------------------------------------------- save / load
 
     private static boolean ignored(String name) {
-        return name.equals(BACKUP) || name.equals(PREFS_FILE);
+        return name.equals(BACKUP) || name.equals(PREFS_FILE) || name.equals("crash_java.txt")
+                || name.equals("diagnostico.txt");
     }
 
     private static File[] live(Activity a) {
