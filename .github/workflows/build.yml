@@ -10,10 +10,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -21,6 +21,8 @@ jobs:
           java-version: '17'
 
       - name: Baixar o APK original (release "base")
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: gh release download base -p game.apk
 
       - name: Android SDK (build-tools e plataforma 28)
@@ -47,6 +49,12 @@ jobs:
           java -jar apktool.jar d game.apk -o tt
           python3 patch_smali.py tt
 
+      - name: Corrigir o crash do Unity em Android novo (Unity-A16-Fixer, de ironweb10, sem alteracoes)
+        run: |
+          curl -fsSL -o unity_a16_fix.py https://github.com/ironweb10/Unity-A16-Fixer/raw/refs/heads/main/unity_a16_fix.py
+          sha256sum unity_a16_fix.py
+          python3 unity_a16_fix.py tt
+
       - name: Recompilar e adicionar o dex do botão
         run: |
           java -jar apktool.jar b tt -o mod.apk
@@ -57,6 +65,8 @@ jobs:
           zip -q mod.apk classes2.dex
 
       - name: Chave de assinatura (criada uma vez e guardada na release "base")
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if gh release download base -p my.jks 2>/dev/null; then
             echo "Chave encontrada"
