@@ -43,7 +43,7 @@ import java.util.Locale;
 
 /**
  * Mod menu: botao redondo arrastavel ("M") que abre um painel com:
- *  - Limitar a 60 Hz (ligado por padrao)
+ *  - Limitar a 60 Hz (desligado por padrao)
  *  - Desempenho sustentado
  *  - Pular dialogos (toques automaticos no centro da tela)
  *  - Salvar / Carregar save
@@ -102,7 +102,7 @@ public class SaveButton {
         title.setPadding(0, 0, 0, dp(a, 8));
         p.addView(title);
 
-        p.addView(prefSwitch(a, sp, "Limitar a 60 Hz", "hz60", true));
+        p.addView(prefSwitch(a, sp, "Limitar a 60 Hz", "hz60", false));
         p.addView(prefSwitch(a, sp, "Desempenho sustentado", "perf", false));
         p.addView(skipSwitch(a));
 
@@ -188,7 +188,7 @@ public class SaveButton {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        apply60(a, sp.getBoolean("hz60", true));
+        apply60(a, sp.getBoolean("hz60", false));
         applyPerf(a, sp.getBoolean("perf", false));
         exitToast(a);
     }
@@ -412,8 +412,13 @@ public class SaveButton {
 
     // Avisa ao abrir quando o jogo anterior terminou por falha, memoria ou travamento.
     private static void exitToast(Activity a) {
-        // Grava o relatorio a cada abertura, mesmo que o jogo feche logo depois.
-        writeText(new File(diagBase(a), "diagnostico.txt"), report(a));
+        // Grava o relatorio a cada abertura (em segundo plano), mesmo que o jogo feche logo depois.
+        final Activity act0 = a;
+        new Thread(new Runnable() {
+            public void run() {
+                writeText(new File(diagBase(act0), "diagnostico.txt"), report(act0));
+            }
+        }).start();
         if (Build.VERSION.SDK_INT < 30) return;
         try {
             List<?> list = exitList(a);
@@ -466,6 +471,40 @@ public class SaveButton {
         }
     }
 
+    // Ultimas linhas do log (somente deste app) da execucao anterior: ajuda a achar a causa da falha.
+    private static String logTail() {
+        try {
+            Process pr = Runtime.getRuntime().exec(new String[] { "logcat", "-d", "-v", "threadtime", "-t", "6000" });
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(pr.getInputStream()));
+            String me = String.valueOf(android.os.Process.myPid());
+            java.util.ArrayList<String[]> rows = new java.util.ArrayList<String[]>();
+            String lastPid = null;
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] parts = line.trim().split("\\s+", 6);
+                if (parts.length < 6) continue;
+                if (parts[2].equals(me)) continue;
+                rows.add(new String[] { parts[2], line });
+                lastPid = parts[2];
+            }
+            r.close();
+            pr.destroy();
+            if (lastPid == null) return "(sem registros de execucoes anteriores)\n";
+            java.util.ArrayList<String> mine = new java.util.ArrayList<String>();
+            for (int i = 0; i < rows.size(); i++) {
+                if (rows.get(i)[0].equals(lastPid)) mine.add(rows.get(i)[1]);
+            }
+            StringBuilder sb = new StringBuilder("PID " + lastPid + ":\n");
+            for (int i = Math.max(0, mine.size() - 40); i < mine.size(); i++) {
+                String s = mine.get(i);
+                sb.append(s.length() > 180 ? s.substring(0, 180) : s).append("\n");
+            }
+            return sb.toString();
+        } catch (Throwable e) {
+            return "(nao consegui ler o log: " + e + ")\n";
+        }
+    }
+
     private static String report(Activity a) {
         StringBuilder sb = new StringBuilder();
         sb.append("Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT)
@@ -498,6 +537,7 @@ public class SaveButton {
                 sb.append("Erro ao ler o historico: ").append(e).append("\n");
             }
         }
+        sb.append("\nLog da execucao anterior:\n").append(logTail());
         String java = readText(new File(diagBase(a), "crash_java.txt"));
         if (java.length() > 0) {
             sb.append("\nUltimo erro Java:\n").append(java.length() > 1500 ? java.substring(0, 1500) : java);
