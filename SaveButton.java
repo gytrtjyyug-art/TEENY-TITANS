@@ -132,6 +132,16 @@ public class SaveButton {
         });
         p.addView(diag);
 
+        Button insp = new Button(a);
+        insp.setText("Inspecionar save");
+        insp.setTextSize(13f);
+        insp.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                showText(a, "Inspecionar save", inspectSave(a));
+            }
+        });
+        p.addView(insp);
+
         p.setVisibility(View.GONE);
         panel = p;
         overlay.addView(p, new FrameLayout.LayoutParams(
@@ -602,8 +612,13 @@ public class SaveButton {
     }
 
     private static void showDiag(final Activity a) {
-        final String text = report(a);
+        String text = report(a);
         writeText(new File(diagBase(a), "diagnostico.txt"), text);
+        showText(a, "Diagnostico", text);
+    }
+
+    // Janela rolavel com o texto e os botoes Copiar / Fechar.
+    private static void showText(final Activity a, String title, final String text) {
         TextView tv = new TextView(a);
         tv.setText(text);
         tv.setTextSize(11f);
@@ -611,19 +626,87 @@ public class SaveButton {
         tv.setPadding(dp(a, 16), dp(a, 8), dp(a, 16), dp(a, 8));
         ScrollView sv = new ScrollView(a);
         sv.addView(tv);
-        new AlertDialog.Builder(a).setTitle("Diagnostico").setView(sv)
+        new AlertDialog.Builder(a).setTitle(title).setView(sv)
                 .setNeutralButton("Copiar", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         try {
                             ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
-                            cm.setPrimaryClip(ClipData.newPlainText("diagnostico", text));
-                            toast(a, "Diagnostico copiado");
+                            cm.setPrimaryClip(ClipData.newPlainText("texto", text));
+                            toast(a, "Copiado");
                         } catch (Throwable e) {
                             toast(a, "Nao consegui copiar: " + e);
                         }
                     }
                 })
                 .setPositiveButton("Fechar", null).show();
+    }
+
+    // Lista os arquivos de save (nome, tamanho, data) e mostra o comeco de cada um.
+    // Serve para descobrir o formato do save (texto, binario ou criptografado). Nao altera nada.
+    private static String inspectSave(Activity a) {
+        StringBuilder sb = new StringBuilder();
+        File data = new File(a.getApplicationInfo().dataDir);
+        File[] roots = new File[] { new File(data, "shared_prefs"), new File(data, "files"), a.getExternalFilesDir(null) };
+        String[] names = new String[] { "shared_prefs", "files", "externa" };
+        int[] count = new int[] { 0 };
+        for (int i = 0; i < roots.length; i++) {
+            sb.append("== ").append(names[i]).append("\n");
+            if (roots[i] == null || !roots[i].exists()) {
+                sb.append("  (nao existe)\n");
+                continue;
+            }
+            walk(roots[i], "", 0, sb, count);
+        }
+        if (count[0] >= 60) sb.append("\n(lista cortada em 60 arquivos)\n");
+        return sb.toString();
+    }
+
+    private static void walk(File f, String rel, int depth, StringBuilder sb, int[] count) {
+        File[] kids = f.listFiles();
+        if (kids == null) return;
+        java.util.Arrays.sort(kids);
+        SimpleDateFormat df = new SimpleDateFormat("dd/MM HH:mm", Locale.US);
+        for (int i = 0; i < kids.length && count[0] < 60; i++) {
+            File k = kids[i];
+            String name = k.getName();
+            if (name.equals(BACKUP)) continue;
+            if (k.isDirectory()) {
+                if (depth < 3) {
+                    sb.append("  ").append(rel).append(name).append("/\n");
+                    walk(k, rel + name + "/", depth + 1, sb, count);
+                }
+                continue;
+            }
+            count[0]++;
+            sb.append("  ").append(rel).append(name).append("  ").append(k.length()).append(" B  ")
+                    .append(df.format(new Date(k.lastModified()))).append("\n");
+            sb.append("    ").append(preview(k)).append("\n");
+        }
+    }
+
+    // Primeiros 48 bytes: em hexadecimal e em texto (. para o que nao e imprimivel).
+    private static String preview(File f) {
+        try {
+            InputStream in = new FileInputStream(f);
+            byte[] b = new byte[48];
+            int n;
+            try {
+                n = in.read(b);
+            } finally {
+                in.close();
+            }
+            if (n <= 0) return "(vazio)";
+            StringBuilder hex = new StringBuilder();
+            StringBuilder txt = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                int c = b[i] & 0xff;
+                hex.append(String.format("%02x", c));
+                txt.append(c >= 32 && c < 127 ? (char) c : '.');
+            }
+            return hex + "  |" + txt + "|";
+        } catch (Throwable e) {
+            return "(nao consegui ler: " + e + ")";
+        }
     }
 
     // ------------------------------------------------------------- save / load
