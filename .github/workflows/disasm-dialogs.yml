@@ -1,0 +1,119 @@
+name: Desmontar dialogos
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/disasm-dialogs.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  disasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Baixar o APK e o dump.txt (release "base")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download base -R "$GITHUB_REPOSITORY" -p game.apk
+          gh release download base -R "$GITHUB_REPOSITORY" -p dump.txt
+          unzip -q -j game.apk lib/arm64-v8a/libil2cpp.so
+          ls -la libil2cpp.so dump.txt
+
+      - name: Instalar o capstone (desmontador ARM64)
+        run: pip install capstone
+
+      - name: Desmontar as classes de dialogo
+        run: |
+          cat > disasm_dialogs.py << 'EOF'
+          import bisect
+          import re
+
+          from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+
+          DUMP = "dump.txt"
+          LIB = "libil2cpp.so"
+          OUT = "disasm_dialogos.txt"
+          TARGET = re.compile(r"^(DialogueTree|DialogueBubble|Dialogue\w*|Conversation\w*|NPCDialogueSystem|TempDialogue\w*)$")
+
+          class_re = re.compile(
+              r"^(?:public |internal |private |protected )?(?:sealed |abstract |static )*"
+              r"(?:class|struct|enum|interface) ([^\s:]+)[^/]*// TypeDefIndex: (\d+)")
+          rva_re = re.compile(r"^\t// RVA: 0x([0-9A-Fa-f]+) Offset: 0x([0-9A-Fa-f]+)")
+          field_re = re.compile(r"^\t[^/\[]*;\s*// 0x[0-9A-Fa-f]+")
+
+          lines = open(DUMP, encoding="utf-8", errors="ignore").read().split("\n")
+          methods = []  # (rva, grupo, classe, nome)
+          fields = {}
+          cur_class, group = "", ""
+          for i, line in enumerate(lines):
+              m = class_re.match(line)
+              if m:
+                  cur_class = m.group(1)
+                  if not cur_class.startswith("<"):
+                      group = cur_class
+                  continue
+              if group and TARGET.match(group) and field_re.match(line):
+                  fields.setdefault(cur_class, []).append(line.strip())
+              m = rva_re.match(line)
+              if m and cur_class:
+                  j = i + 1
+                  while j < len(lines) and not lines[j].strip():
+                      j += 1
+                  sig = lines[j].strip() if j < len(lines) else ""
+                  mm = re.search(r"([^\s(]+)\(", sig)
+                  methods.append((int(m.group(1), 16), group, cur_class, mm.group(1) if mm else "?"))
+
+          all_rvas = sorted(set(r for r, _, _, _ in methods))
+          names = {}
+          for rva, grp, cls, name in methods:
+              names.setdefault(rva, cls + "." + name)
+
+
+          def label(addr):
+              # So rotula quando o alvo e exatamente o inicio de um metodo conhecido (evita rotulos enganosos).
+              return names.get(addr)
+
+
+          data = open(LIB, "rb").read()
+          md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+          targets = sorted((r, g, c, n) for r, g, c, n in methods if TARGET.match(g or ""))
+          print("metodos no grupo de dialogos:", len(targets))
+
+          total = 0
+          with open(OUT, "w", encoding="utf-8") as f:
+              f.write("# Desmontagem ARM64 (libil2cpp.so) das classes de dialogo\n")
+              f.write("# Chamadas bl/b sao anotadas com o nome do metodo quando ele esta no dump.\n\n")
+              for cls, fl in fields.items():
+                  f.write("## Campos de %s\n" % cls)
+                  for x in fl:
+                      f.write("  %s\n" % x)
+                  f.write("\n")
+              for rva, grp, cls, name in targets:
+                  k = bisect.bisect_right(all_rvas, rva)
+                  nxt = all_rvas[k] if k < len(all_rvas) else rva + 4
+                  size = max(4, min(nxt - rva, 8000))
+                  f.write("\n### %s.%s  RVA 0x%X  tamanho %d bytes\n" % (cls, name, rva, size))
+                  for insn in md.disasm(data[rva:rva + size], rva):
+                      text = "%x: %s %s" % (insn.address, insn.mnemonic, insn.op_str)
+                      if insn.mnemonic in ("bl", "b") and insn.op_str.startswith("#0x"):
+                          lab = label(int(insn.op_str[1:], 16))
+                          if lab:
+                              text += "   ; -> " + lab
+                      f.write(text + "\n")
+                      total += 1
+          print("instrucoes escritas:", total)
+          EOF
+          python3 disasm_dialogs.py
+          ls -la disasm_dialogos.txt
+
+      - name: Publicar o disasm_dialogos.txt na release "base"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload base disasm_dialogos.txt -R "$GITHUB_REPOSITORY" --clobber
