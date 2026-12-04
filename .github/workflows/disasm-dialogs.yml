@@ -56,7 +56,9 @@ jobs:
               m = class_re.match(line)
               if m:
                   cur_class = m.group(1)
-                  if not cur_class.startswith("<"):
+                  if "." in cur_class and not cur_class.startswith("."):
+                      group = cur_class.split(".")[0]  # classes aninhadas, ex.: DialogueTree.<ProcessDialogue>c__IteratorB
+                  elif not cur_class.startswith("<"):
                       group = cur_class
                   continue
               if group and TARGET.match(group) and field_re.match(line):
