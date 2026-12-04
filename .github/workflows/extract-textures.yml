@@ -1,0 +1,194 @@
+name: Extrair texturas
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/extract-textures.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Baixar o APK e o OBB (release "base")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download base -R "$GITHUB_REPOSITORY" -p game.apk
+          gh release download base -R "$GITHUB_REPOSITORY" -p 'main.1151.com.turner.ttgfigures.obb*'
+          mv main.1151.com.turner.ttgfigures.obb* game.obb
+          ls -la game.apk game.obb
+
+      - name: Montar a pasta Data (APK + OBB) e juntar os arquivos .splitN
+        run: |
+          mkdir Data tmp_apk tmp_obb
+          unzip -q -o game.apk 'assets/bin/Data/*' -d tmp_apk
+          unzip -q -o game.obb 'assets/bin/Data/*' -d tmp_obb
+          cp -r tmp_apk/assets/bin/Data/. Data/
+          cp -r tmp_obb/assets/bin/Data/. Data/
+          rm -rf tmp_apk tmp_obb
+          cat > join_splits.py << 'EOF'
+          import pathlib
+          import re
+
+          d = pathlib.Path("Data")
+          groups = {}
+          for p in d.rglob("*"):
+              m = re.match(r"(.+)\.split(\d+)$", p.name)
+              if p.is_file() and m:
+                  groups.setdefault((p.parent, m.group(1)), []).append((int(m.group(2)), p))
+          for (parent, base), parts in groups.items():
+              with open(parent / base, "wb") as w:
+                  for _, p in sorted(parts):
+                      w.write(p.read_bytes())
+              for _, p in parts:
+                  p.unlink()
+          print("arquivos .split juntados:", len(groups))
+          EOF
+          python3 join_splits.py
+          du -sh Data
+          ls Data | wc -l
+
+      - name: Instalar o UnityPy
+        run: pip install UnityPy pillow
+
+      - name: Extrair texturas e inventario
+        run: |
+          cat > extract_textures.py << 'EOF'
+          import collections
+          import csv
+          import os
+          import time
+
+          import UnityPy
+          from PIL import Image, ImageDraw
+
+          OUT = "out"
+          os.makedirs(OUT + "/raw", exist_ok=True)
+          os.makedirs(OUT + "/sheets", exist_ok=True)
+          logf = open(OUT + "/log.txt", "w", encoding="utf-8")
+
+
+          def say(*a):
+              s = " ".join(str(x) for x in a)
+              print(s, flush=True)
+              logf.write(s + "\n")
+              logf.flush()
+
+
+          t0 = time.time()
+          env = UnityPy.load("Data")
+          say("arquivos carregados:", len(env.files), "em", round(time.time() - t0), "s")
+
+          # 1) inventario por tipo de objeto
+          counts = collections.Counter()
+          by_type = collections.defaultdict(list)
+          for obj in env.objects:
+              name = obj.type.name
+              counts[name] += 1
+              if name in ("Texture2D", "MonoBehaviour"):
+                  by_type[name].append(obj)
+          with open(OUT + "/inventario.txt", "w", encoding="utf-8") as f:
+              for k, v in counts.most_common():
+                  f.write("%8d  %s\n" % (v, k))
+          say("tipos mais comuns:", counts.most_common(10))
+
+          # 2) MonoBehaviours: contagem por classe e dados brutos dos "Database"
+          mb = collections.Counter()
+          saved = 0
+          t1 = time.time()
+          for obj in by_type["MonoBehaviour"]:
+              if time.time() - t1 > 900:
+                  say("limite de tempo nos MonoBehaviours")
+                  break
+              try:
+                  cls = obj.read().m_Script.read().m_ClassName
+              except Exception:
+                  cls = "(ilegivel)"
+              mb[cls] += 1
+              if "Database" in cls and saved < 40:
+                  try:
+                      raw = obj.get_raw_data()
+                      fn = "%s_%d_%s.bin" % (str(obj.assets_file.name).replace("/", "_"), obj.path_id, cls)
+                      with open(OUT + "/raw/" + fn, "wb") as w:
+                          w.write(bytes(raw[:8000000]))
+                      saved += 1
+                  except Exception as e:
+                      say("erro ao salvar", cls, type(e).__name__)
+          with open(OUT + "/monobehaviours.txt", "w", encoding="utf-8") as f:
+              for k, v in mb.most_common():
+                  f.write("%8d  %s\n" % (v, k))
+          say("MonoBehaviours por classe (top 15):", mb.most_common(15), "| dados brutos salvos:", saved)
+
+          # 3) texturas: lista completa em CSV
+          rows = []
+          objmap = {}
+          t2 = time.time()
+          for i, obj in enumerate(by_type["Texture2D"]):
+              if time.time() - t2 > 1500:
+                  say("limite de tempo nas texturas")
+                  break
+              try:
+                  d = obj.read()
+                  row = (str(obj.assets_file.name), obj.path_id, d.m_Name, d.m_Width, d.m_Height, str(d.m_TextureFormat))
+              except Exception as e:
+                  row = (str(obj.assets_file.name), obj.path_id, "(erro %s)" % type(e).__name__, 0, 0, "")
+              rows.append(row)
+              objmap[(row[0], row[1])] = obj
+              if i % 500 == 0:
+                  say("texturas lidas:", i)
+          with open(OUT + "/texturas.csv", "w", newline="", encoding="utf-8") as f:
+              w = csv.writer(f)
+              w.writerow(["arquivo", "path_id", "nome", "largura", "altura", "formato"])
+              w.writerows(rows)
+          say("texturas:", len(rows))
+
+          # 4) folhas de contato com as 150 maiores texturas
+          top = sorted([r for r in rows if r[3] and r[4]], key=lambda r: -(r[3] * r[4]))[:150]
+          CELL_W, CELL_H, COLS, ROWS = 320, 350, 5, 5
+          per = COLS * ROWS
+          sheets = 0
+          for s in range(0, len(top), per):
+              sheet = Image.new("RGB", (COLS * CELL_W, ROWS * CELL_H), (60, 60, 60))
+              draw = ImageDraw.Draw(sheet)
+              for k, r in enumerate(top[s:s + per]):
+                  x, y = (k % COLS) * CELL_W, (k // COLS) * CELL_H
+                  try:
+                      img = objmap[(r[0], r[1])].read().image.convert("RGBA")
+                      img.thumbnail((CELL_W - 10, CELL_H - 50))
+                      bg = Image.new("RGBA", img.size, (110, 110, 110, 255))
+                      bg.alpha_composite(img)
+                      sheet.paste(bg.convert("RGB"), (x + 5, y + 5))
+                  except Exception as e:
+                      draw.text((x + 8, y + 8), "erro: " + type(e).__name__, fill=(255, 120, 120))
+                  draw.text((x + 6, y + CELL_H - 40), "%s" % str(r[2])[:44], fill=(255, 255, 255))
+                  draw.text((x + 6, y + CELL_H - 26), "%dx%d %s #%d" % (r[3], r[4], r[5][-12:], s + k + 1), fill=(200, 200, 200))
+              sheet.save("%s/sheets/folha_%02d.jpg" % (OUT, s // per + 1), quality=72)
+              sheets += 1
+              say("folha", sheets, "pronta")
+
+          with open(OUT + "/resumo.txt", "w", encoding="utf-8") as f:
+              f.write("arquivos carregados: %d\ntexturas: %d\nfolhas: %d\nmonobehaviours: %d\n" %
+                      (len(env.files), len(rows), sheets, sum(mb.values())))
+          say("pronto em", round(time.time() - t0), "s")
+          EOF
+          python3 extract_textures.py
+
+      - name: Empacotar o resultado
+        if: always()
+        run: |
+          test -d out && zip -r -q texturas.zip out
+          ls -la texturas.zip
+
+      - name: Publicar o texturas.zip na release "base"
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload base texturas.zip -R "$GITHUB_REPOSITORY" --clobber
