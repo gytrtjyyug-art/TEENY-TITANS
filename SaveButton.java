@@ -63,6 +63,15 @@ public class SaveButton {
     private static View panel;
     private static TextView fab;
     private static boolean skip;
+    private static Switch skipSw;
+    private static final long SKIP_AUTO_OFF_MS = 30000L;
+
+    // "Pular dialogos" desliga sozinho depois de 30 s, para nao ficar ligado fora das conversas.
+    private static final Runnable AUTO_OFF = new Runnable() {
+        public void run() {
+            if (skipSw != null && skipSw.isChecked()) skipSw.setChecked(false);
+        }
+    };
 
     // Repete um toque no centro da tela enquanto "Pular dialogos" estiver ligado.
     private static final Runnable TAP_LOOP = new Runnable() {
@@ -222,12 +231,15 @@ public class SaveButton {
 
     // "Pular dialogos" nao e lembrado entre aberturas: o jogo sempre comeca com ele desligado.
     private static Switch skipSwitch(final Activity a) {
-        Switch s = baseSwitch(a, "Pular dialogos");
+        Switch s = baseSwitch(a, "Pular dialogos (desliga em 30 s)");
+        skipSw = s;
         s.setChecked(false);
         s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             public void onCheckedChanged(CompoundButton b, boolean on) {
                 skip = on;
                 H.removeCallbacks(TAP_LOOP);
+                H.removeCallbacks(AUTO_OFF);
+                if (on) H.postDelayed(AUTO_OFF, SKIP_AUTO_OFF_MS);
                 if (nativeSkipAvailable()) {
                     try {
                         setNativeSkip(on);
