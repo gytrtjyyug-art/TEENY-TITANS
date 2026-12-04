@@ -110,7 +110,7 @@ public class SaveButton {
         p.addView(skipSwitch(a));
 
         TextView hint = new TextView(a);
-        hint.setText("Pular dialogos toca no centro da tela sem parar. Desligue fora dos dialogos.");
+        hint.setText("Pular dialogos: avanca a espera do toque nas conversas (modo nativo). Sem o patch, toca no centro da tela; desligue fora dos dialogos.");
         hint.setTextColor(0xFFAAAAAA);
         hint.setTextSize(11f);
         hint.setPadding(0, dp(a, 4), 0, dp(a, 8));
@@ -228,7 +228,15 @@ public class SaveButton {
             public void onCheckedChanged(CompoundButton b, boolean on) {
                 skip = on;
                 H.removeCallbacks(TAP_LOOP);
-                if (on) H.post(TAP_LOOP);
+                if (nativeSkipAvailable()) {
+                    try {
+                        setNativeSkip(on);
+                    } catch (Throwable e) {
+                        toast(a, "Erro no pulo nativo: " + e);
+                    }
+                } else if (on) {
+                    H.post(TAP_LOOP);
+                }
                 updateFab(a);
             }
         });
@@ -313,6 +321,84 @@ public class SaveButton {
 
     private static void applyPerf(Activity a, boolean on) {
         if (Build.VERSION.SDK_INT >= 24) a.getWindow().setSustainedPerformanceMode(on);
+    }
+
+    // ------------------------------------------------ pular dialogos (nativo)
+    // O patch no libil2cpp.so (feito na build) desvia a espera do toque em DialogueTree.ProcessDialogue
+    // para um trecho que le um byte de flag. Aqui o menu liga e desliga esse byte.
+
+    private static final long HOOK_VA = 0x5F080CL;
+    private static final int HOOK_OPCODE = 0x1440850D;
+    private static final long FLAG_VA = 0x18C1540L;
+    private static Object unsafe;
+    private static java.lang.reflect.Method uPutByte;
+    private static long il2Base;
+    private static boolean nativeChecked;
+    private static boolean nativeOk;
+
+    private static long findBase() {
+        try {
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+            try {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (!line.contains("libil2cpp.so")) continue;
+                    String[] p = line.trim().split("\\s+");
+                    if (p.length >= 3 && p[2].equals("00000000")) {
+                        return Long.parseLong(p[0].substring(0, p[0].indexOf('-')), 16);
+                    }
+                }
+            } finally {
+                r.close();
+            }
+        } catch (Throwable e) {
+        }
+        return 0L;
+    }
+
+    private static boolean writable(long addr) {
+        try {
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+            try {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    String[] p = line.trim().split("\\s+");
+                    if (p.length < 2) continue;
+                    String[] se = p[0].split("-");
+                    long s = Long.parseLong(se[0], 16);
+                    long e = Long.parseLong(se[1], 16);
+                    if (addr >= s && addr < e) return p[1].length() > 1 && p[1].charAt(1) == 'w';
+                }
+            } finally {
+                r.close();
+            }
+        } catch (Throwable e) {
+        }
+        return false;
+    }
+
+    // Disponivel somente se o patch esta no libil2cpp.so carregado e o byte de flag e gravavel.
+    private static synchronized boolean nativeSkipAvailable() {
+        if (nativeChecked) return nativeOk;
+        nativeChecked = true;
+        try {
+            il2Base = findBase();
+            if (il2Base == 0L) return false;
+            Class<?> uc = Class.forName("sun.misc.Unsafe");
+            java.lang.reflect.Field f = uc.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            unsafe = f.get(null);
+            uPutByte = uc.getMethod("putByte", long.class, byte.class);
+            int op = (Integer) uc.getMethod("getInt", long.class).invoke(unsafe, il2Base + HOOK_VA);
+            nativeOk = (op == HOOK_OPCODE) && writable(il2Base + FLAG_VA);
+        } catch (Throwable e) {
+            nativeOk = false;
+        }
+        return nativeOk;
+    }
+
+    private static void setNativeSkip(boolean on) throws Exception {
+        uPutByte.invoke(unsafe, il2Base + FLAG_VA, Byte.valueOf((byte) (on ? 1 : 0)));
     }
 
     // ------------------------------------------------------ pular dialogos (toque)
@@ -603,6 +689,7 @@ public class SaveButton {
                 sb.append("Erro ao ler o historico: ").append(e).append("\n");
             }
         }
+        sb.append("\nPulo de dialogos nativo: ").append(nativeSkipAvailable() ? "disponivel" : "indisponivel").append("\n");
         sb.append("\nLog da execucao anterior:\n").append(logTail());
         String java = readText(new File(diagBase(a), "crash_java.txt"));
         if (java.length() > 0) {
