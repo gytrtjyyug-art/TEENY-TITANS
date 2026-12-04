@@ -55,6 +55,151 @@ jobs:
           sha256sum unity_a16_fix.py
           python3 unity_a16_fix.py tt
 
+      - name: Pular dialogos nativo (patch no libil2cpp.so arm64, v1.2.7)
+        run: |
+          cat > patch_skip.py << 'EOF'
+          import struct
+          import sys
+
+          # Pular dialogos (nativo): libil2cpp.so do Teeny Titans v1.2.7, arm64.
+          # Alvo: DialogueTree.<ProcessDialogue>c__IteratorB.MoveNext, estado 7 (espera o toque para avancar).
+          # A chamada Input.GetMouseButtonDown(0) passa a desviar para um trecho no fim do codigo que devolve
+          # "tocou" quando um byte de flag (ligado pelo menu em tempo de execucao) vale 1.
+          HOOK_VA = 0x5F080C
+          RET_VA = 0x5F0810
+          CAVE_VA = 0x1611C40   # folga de zeros depois do ultimo byte de codigo
+          FLAG_VA = 0x18C1540   # byte depois do fim do .bss (pagina ja mapeada, sem uso pelo programa)
+          EXPECT = {0x5F0808: 0xAA1F03E2, 0x5F080C: 0x941E1385, 0x5F0810: 0x360000E0}
+          CALL_TARGET = 0xD75620  # UnityEngine.Input.GetMouseButtonDown
+
+
+          def enc_b(pc, target, link=False):
+              d = target - pc
+              assert d % 4 == 0 and -(1 << 27) <= d < (1 << 27), "desvio fora do alcance"
+              return (0x94000000 if link else 0x14000000) | ((d // 4) & 0x3FFFFFF)
+
+
+          def enc_adrp(rd, pc, target):
+              pages = (target >> 12) - (pc >> 12)
+              assert -(1 << 20) <= pages < (1 << 20)
+              return 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5) | rd
+
+
+          def enc_ldrb(rt, rn, imm12):
+              assert 0 <= imm12 < 4096
+              return 0x39400000 | (imm12 << 10) | (rn << 5) | rt
+
+
+          def enc_cbz(rt, pc, target):
+              d = target - pc
+              assert d % 4 == 0
+              return 0x34000000 | (((d // 4) & 0x7FFFF) << 5) | rt
+
+
+          MOV_W0_1 = 0x320003E0  # orr w0, wzr, #1 (mesma forma que o compilador usa para mov w0, #1)
+
+
+          def sx(v, bits):
+              return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+
+          def skip(msg):
+              print("NAO APLICADO:", msg)
+              sys.exit(0)
+
+
+          path = sys.argv[1]
+          data = bytearray(open(path, "rb").read())
+          if data[:4] != b"\x7fELF" or data[4] != 2 or struct.unpack_from("<H", data, 0x12)[0] != 183:
+              skip("nao e um ELF arm64")
+          phoff, = struct.unpack_from("<Q", data, 0x20)
+          phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+          loads = []
+          for i in range(phnum):
+              t, fl, off, va, pa, fs, ms, al = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+              if t == 1:
+                  loads.append((fl, off, va, fs, ms))
+
+
+          def v2o(va):
+              for fl, off, v, fs, ms in loads:
+                  if v <= va < v + fs:
+                      return off + va - v
+              return None
+
+
+          def w(va):
+              o = v2o(va)
+              return None if o is None else struct.unpack_from("<I", data, o)[0]
+
+
+          # 1) versao certa da biblioteca? (bytes ao redor do ponto de patch)
+          for va, val in EXPECT.items():
+              if w(va) != val:
+                  skip("a biblioteca nao e a versao esperada (0x%x tem %s)" % (va, None if w(va) is None else "%08x" % w(va)))
+
+          # 2) autoteste dos codificadores contra instrucoes reais da propria biblioteca
+          tests = [
+              (enc_adrp(8, 0x5F0898, 0x1792000), w(0x5F0898), "adrp"),
+              (enc_ldrb(8, 20, 0x394), w(0x5F056C), "ldrb"),
+              (enc_cbz(21, 0x5F0648, 0x5F11F0), w(0x5F0648), "cbz"),
+              (MOV_W0_1, w(0x5F1FC4), "mov w0,#1"),
+          ]
+          orig_bl = w(HOOK_VA)
+          target = HOOK_VA + sx(orig_bl & 0x3FFFFFF, 26) * 4
+          tests.append((enc_b(HOOK_VA, target, True), orig_bl, "bl"))
+          tests.append((enc_b(0x5F1F84, 0x5F1FA0), w(0x5F1F84), "b"))
+          for got, want, name in tests:
+              if got != want:
+                  skip("autoteste do codificador falhou em %s (%08x != %08x)" % (name, got, want))
+          if target != CALL_TARGET:
+              skip("alvo da chamada inesperado: 0x%x" % target)
+
+          # 3) o trecho livre e o byte de flag estao onde esperado?
+          text = [l for l in loads if l[0] & 1]  # executavel
+          rw = [l for l in loads if l[0] == 6][-1]
+          text_end = text[0][2] + text[0][3]
+          cave_off = text[0][1] + CAVE_VA - text[0][2]
+          if not (text_end <= CAVE_VA and CAVE_VA + 28 <= ((text_end + 0xFFF) & ~0xFFF)):
+              skip("o trecho livre nao cabe depois do codigo")
+          if any(data[cave_off:cave_off + 28]):
+              skip("o trecho livre nao esta zerado")
+          rw_end = rw[2] + rw[4]
+          if not (rw_end <= FLAG_VA < ((rw_end + 0xFFF) & ~0xFFF)):
+              skip("o byte de flag esta fora da pagina esperada")
+
+          # 4) monta o trecho e o desvio
+          cave = [
+              enc_adrp(8, CAVE_VA, FLAG_VA),                 # adrp x8, flag
+              enc_ldrb(8, 8, FLAG_VA & 0xFFF),               # ldrb w8, [x8, #flag]
+              enc_cbz(8, CAVE_VA + 8, CAVE_VA + 20),         # cbz  w8, chamada_original
+              MOV_W0_1,                                      # mov  w0, #1   (tocou)
+              enc_b(CAVE_VA + 16, RET_VA),                   # b    volta
+              enc_b(CAVE_VA + 20, CALL_TARGET, link=True),   # bl   Input.GetMouseButtonDown (original)
+              enc_b(CAVE_VA + 24, RET_VA),                   # b    volta
+          ]
+          hook = enc_b(HOOK_VA, CAVE_VA)
+          struct.pack_into("<7I", data, cave_off, *cave)
+          struct.pack_into("<I", data, v2o(HOOK_VA), hook)
+          open(path, "wb").write(data)
+          print("APLICADO em", path)
+          print("HOOK_OPCODE = 0x%08X  (b 0x%X)" % (hook, CAVE_VA))
+          print("CAVE_VA = 0x%X  FLAG_VA = 0x%X" % (CAVE_VA, FLAG_VA))
+
+          # 5) conferencia visual com o capstone, se estiver instalado
+          try:
+              from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+              md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+              for va in (HOOK_VA,):
+                  for i in md.disasm(bytes(data[v2o(va):v2o(va) + 4]), va):
+                      print("  %x: %s %s" % (i.address, i.mnemonic, i.op_str))
+              for i in md.disasm(bytes(data[cave_off:cave_off + 28]), CAVE_VA):
+                  print("  %x: %s %s" % (i.address, i.mnemonic, i.op_str))
+          except ImportError:
+              print("(capstone ausente: sem conferencia visual)")
+          EOF
+          python3 patch_skip.py tt/lib/arm64-v8a/libil2cpp.so
+
       - name: Recompilar e adicionar o dex do botão
         run: |
           java -jar apktool.jar b tt -o mod.apk
