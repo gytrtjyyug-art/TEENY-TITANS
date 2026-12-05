@@ -258,14 +258,19 @@ public class SaveButton {
 
     // Modo debug da cidade: mostra os botoes de debug do proprio jogo na proxima vez que a cidade carregar.
     private static Switch debugSwitch(final Activity a, final SharedPreferences sp) {
-        Switch s = baseSwitch(a, "Modo debug (ao entrar na cidade)");
+        Switch s = baseSwitch(a, "Modo debug (reabra o jogo)");
         boolean on = sp.getBoolean("dbg", false);
         s.setChecked(on);
-        if (on) applyDebugFlag(a, true, 40, false);
+        if (on) applyDebugFlag(a, true, 30);
         s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             public void onCheckedChanged(CompoundButton b, boolean isOn) {
                 sp.edit().putBoolean("dbg", isOn).apply();
-                applyDebugFlag(a, isOn, 15, true);
+                if (!nativeDebugAvailable()) {
+                    toast(a, "Modo debug indisponivel nesta build (veja M > Diagnostico).");
+                    return;
+                }
+                applyDebugFlag(a, isOn, 0);
+                toast(a, isOn ? "Debug ligado: feche e abra o jogo para os botoes aparecerem." : "Debug desligado: vale na proxima vez que abrir o jogo.");
             }
         });
         return s;
@@ -361,6 +366,8 @@ public class SaveButton {
     private static final long DBG_HOOK_VA = 0x675C04L;
     private static final int DBG_HOOK_OPCODE = 0x143E7017;
     private static final long DBG_FLAG_VA = 0x18C1541L;
+    private static final long DBG2_HOOK_VA = 0x5D5130L;
+    private static final int DBG2_HOOK_OPCODE = 0x1440F2D4;
     private static Object unsafe;
     private static java.lang.reflect.Method uPutByte;
     private static java.lang.reflect.Method uGetInt;
@@ -442,15 +449,10 @@ public class SaveButton {
         return hookPresent(HOOK_VA, HOOK_OPCODE, FLAG_VA);
     }
 
+    // O modo debug usa dois patches: ShowDebugButtons (mostra os botoes) e DebugEditorOnly.Awake (nao destroi os objetos).
     private static boolean nativeDebugAvailable() {
-        try {
-            if (!nativeInit()) return false;
-            int op = (Integer) uGetInt.invoke(unsafe, il2Base + DBG_HOOK_VA);
-            boolean flagOk = writable(il2Base + DBG_FLAG_VA);
-            return flagOk && (op == DBG_HOOK_OPCODE || op != 0);
-        } catch (Throwable e) {
-            return false;
-        }
+        return hookPresent(DBG_HOOK_VA, DBG_HOOK_OPCODE, DBG_FLAG_VA)
+                && hookPresent(DBG2_HOOK_VA, DBG2_HOOK_OPCODE, DBG_FLAG_VA);
     }
 
     private static void setFlag(long flagVa, boolean on) throws Exception {
@@ -462,13 +464,10 @@ public class SaveButton {
     }
 
     // Modo debug da cidade: liga o byte de flag; os botoes de debug aparecem quando a cidade carregar de novo.
-    private static void applyDebugFlag(final Activity a, final boolean on, final int triesLeft, final boolean notifyWhenDone) {
+    private static void applyDebugFlag(final Activity a, final boolean on, final int triesLeft) {
         if (nativeDebugAvailable()) {
             try {
                 setFlag(DBG_FLAG_VA, on);
-                if (notifyWhenDone) {
-                    toast(a, on ? "Debug ligado: saia e entre na cidade de novo." : "Debug desligado.");
-                }
             } catch (Throwable e) {
                 toast(a, "Erro no modo debug: " + e);
             }
@@ -477,11 +476,9 @@ public class SaveButton {
         if (triesLeft > 0) {
             H.postDelayed(new Runnable() {
                 public void run() {
-                    applyDebugFlag(a, on, triesLeft - 1, notifyWhenDone);
+                    applyDebugFlag(a, on, triesLeft - 1);
                 }
-            }, 1500);
-        } else if (notifyWhenDone) {
-            toast(a, "Modo debug indisponivel nesta build (veja M > Diagnostico).");
+            }, 2000);
         }
     }
 
