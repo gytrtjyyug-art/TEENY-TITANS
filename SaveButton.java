@@ -261,16 +261,11 @@ public class SaveButton {
         Switch s = baseSwitch(a, "Modo debug (ao entrar na cidade)");
         boolean on = sp.getBoolean("dbg", false);
         s.setChecked(on);
-        if (on) applyDebugFlag(a, true, 30);
+        if (on) applyDebugFlag(a, true, 40, false);
         s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             public void onCheckedChanged(CompoundButton b, boolean isOn) {
                 sp.edit().putBoolean("dbg", isOn).apply();
-                if (!nativeDebugAvailable()) {
-                    toast(a, "Modo debug indisponivel nesta build (veja M > Diagnostico).");
-                    return;
-                }
-                applyDebugFlag(a, isOn, 0);
-                toast(a, isOn ? "Debug ligado: saia e entre na cidade de novo." : "Debug desligado.");
+                applyDebugFlag(a, isOn, 15, true);
             }
         });
         return s;
@@ -448,7 +443,14 @@ public class SaveButton {
     }
 
     private static boolean nativeDebugAvailable() {
-        return hookPresent(DBG_HOOK_VA, DBG_HOOK_OPCODE, DBG_FLAG_VA);
+        try {
+            if (!nativeInit()) return false;
+            int op = (Integer) uGetInt.invoke(unsafe, il2Base + DBG_HOOK_VA);
+            boolean flagOk = writable(il2Base + DBG_FLAG_VA);
+            return flagOk && (op == DBG_HOOK_OPCODE || op != 0);
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     private static void setFlag(long flagVa, boolean on) throws Exception {
@@ -460,10 +462,13 @@ public class SaveButton {
     }
 
     // Modo debug da cidade: liga o byte de flag; os botoes de debug aparecem quando a cidade carregar de novo.
-    private static void applyDebugFlag(final Activity a, final boolean on, final int triesLeft) {
+    private static void applyDebugFlag(final Activity a, final boolean on, final int triesLeft, final boolean notifyWhenDone) {
         if (nativeDebugAvailable()) {
             try {
                 setFlag(DBG_FLAG_VA, on);
+                if (notifyWhenDone) {
+                    toast(a, on ? "Debug ligado: saia e entre na cidade de novo." : "Debug desligado.");
+                }
             } catch (Throwable e) {
                 toast(a, "Erro no modo debug: " + e);
             }
@@ -472,9 +477,11 @@ public class SaveButton {
         if (triesLeft > 0) {
             H.postDelayed(new Runnable() {
                 public void run() {
-                    applyDebugFlag(a, on, triesLeft - 1);
+                    applyDebugFlag(a, on, triesLeft - 1, notifyWhenDone);
                 }
-            }, 2000);
+            }, 1500);
+        } else if (notifyWhenDone) {
+            toast(a, "Modo debug indisponivel nesta build (veja M > Diagnostico).");
         }
     }
 
