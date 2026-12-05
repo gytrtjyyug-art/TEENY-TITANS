@@ -66,6 +66,8 @@ jobs:
           #     Input.GetMouseButtonDown(0); com o byte de flag ligado pelo menu, a espera passa direto.
           #  2) Modo debug da cidade: CityController.ShowDebugButtons(bool show) guarda "show" em w22; com o byte
           #     de flag ligado, "show" vira true e os botoes de debug da cidade aparecem.
+          #  3) Objetos de debug: DebugEditorOnly.Awake faz Destroy(gameObject) no aparelho (a classe e "so editor");
+          #     com o mesmo byte de flag do modo debug ligado, o Awake retorna logo e os objetos de debug sobrevivem.
           # Cada patch usa um trecho de zeros livre no fim do codigo e um byte de flag logo apos o .bss.
 
           SKIP = dict(
@@ -74,6 +76,11 @@ jobs:
           DEBUG = dict(
               nome="modo debug da cidade", hook=0x675C04, ret=0x675C08, cave=0x1611C60, flag=0x18C1541,
               expect={0x675C00: 0x395EFE88, 0x675C04: 0x2A0103F6, 0x675C08: 0xAA0003F3})
+
+          DEBUG2 = dict(
+              nome="objetos de debug (DebugEditorOnly)", hook=0x5D5130, ret=0x5D5134, cave=0x1611C80, flag=0x18C1541,
+              expect={0x5D5130: 0xA9BE4FF4, 0x5D5134: 0xA9017BFD, 0x5D5138: 0x910043FD})
+          RET = 0xD65F03C0
 
 
           class Skip(Exception):
@@ -173,6 +180,7 @@ jobs:
                   (enc_mov1(8), w(0x675C20), "mov w8,#1"),
                   (enc_b(SKIP["hook"], target, True), bl, "bl"),
                   (enc_b(0x5F1F84, 0x5F1FA0), w(0x5F1F84), "b"),
+                  (RET, w(0x5F1FEC), "ret"),
               ]
               for got, want, name in tests:
                   if want is None or got != want:
@@ -218,6 +226,24 @@ jobs:
               return hook
 
 
+          def apply_debug2():
+              p = DEBUG2
+              cave_off = check_common(p, 24)
+              c = p["cave"]
+              words = [
+                  enc_adrp(9, c, p["flag"]),                # adrp x9, flag
+                  enc_ldrb(9, 9, p["flag"] & 0xFFF),        # ldrb w9, [x9, #flag]
+                  enc_cbz(9, c + 8, c + 16),                # cbz  w9, original
+                  RET,                                      # ret   (flag ligada: nao destroi o objeto)
+                  0xA9BE4FF4,                               # stp  x20, x19, [sp, #-0x20]!  (instrucao original)
+                  enc_b(c + 20, p["ret"]),                  # b    resto do Awake
+              ]
+              struct.pack_into("<6I", data, cave_off, *words)
+              hook = enc_b(p["hook"], c)
+              struct.pack_into("<I", data, v2o(p["hook"]), hook)
+              return hook
+
+
           try:
               selftest()
           except Skip as e:
@@ -225,7 +251,7 @@ jobs:
               sys.exit(0)
 
           applied = 0
-          for fn, p in ((apply_skip, SKIP), (apply_debug, DEBUG)):
+          for fn, p in ((apply_skip, SKIP), (apply_debug, DEBUG), (apply_debug2, DEBUG2)):
               try:
                   hook = fn()
                   applied += 1
@@ -237,7 +263,7 @@ jobs:
           try:
               from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
               md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-              for p, size in ((SKIP, 28), (DEBUG, 24)):
+              for p, size in ((SKIP, 28), (DEBUG, 24), (DEBUG2, 24)):
                   if w(p["hook"]) is not None and (w(p["hook"]) >> 26) == 0b000101:
                       for va, n in ((p["hook"], 4), (p["cave"], size)):
                           o = v2o(va) if v2o(va) is not None else text[1] + va - text[2]
