@@ -117,6 +117,7 @@ public class SaveButton {
         p.addView(prefSwitch(a, sp, "Limitar a 60 Hz", "hz60", false));
         p.addView(prefSwitch(a, sp, "Desempenho sustentado", "perf", false));
         p.addView(skipSwitch(a));
+        p.addView(debugSwitch(a, sp));
 
         TextView hint = new TextView(a);
         hint.setText("Pular dialogos: avanca a espera do toque nas conversas (modo nativo). Sem o patch, toca no centro da tela; desligue fora dos dialogos.");
@@ -255,6 +256,26 @@ public class SaveButton {
         return s;
     }
 
+    // Modo debug da cidade: mostra os botoes de debug do proprio jogo na proxima vez que a cidade carregar.
+    private static Switch debugSwitch(final Activity a, final SharedPreferences sp) {
+        Switch s = baseSwitch(a, "Modo debug (ao entrar na cidade)");
+        boolean on = sp.getBoolean("dbg", false);
+        s.setChecked(on);
+        if (on) applyDebugFlag(a, true, 30);
+        s.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            public void onCheckedChanged(CompoundButton b, boolean isOn) {
+                sp.edit().putBoolean("dbg", isOn).apply();
+                if (!nativeDebugAvailable()) {
+                    toast(a, "Modo debug indisponivel nesta build (veja M > Diagnostico).");
+                    return;
+                }
+                applyDebugFlag(a, isOn, 0);
+                toast(a, isOn ? "Debug ligado: saia e entre na cidade de novo." : "Debug desligado.");
+            }
+        });
+        return s;
+    }
+
     private static Switch baseSwitch(Activity a, String text) {
         Switch s = new Switch(a);
         s.setText(text);
@@ -342,11 +363,13 @@ public class SaveButton {
     private static final long HOOK_VA = 0x5F080CL;
     private static final int HOOK_OPCODE = 0x1440850D;
     private static final long FLAG_VA = 0x18C1540L;
+    private static final long DBG_HOOK_VA = 0x675C04L;
+    private static final int DBG_HOOK_OPCODE = 0x143E7017;
+    private static final long DBG_FLAG_VA = 0x18C1541L;
     private static Object unsafe;
     private static java.lang.reflect.Method uPutByte;
+    private static java.lang.reflect.Method uGetInt;
     private static long il2Base;
-    private static boolean nativeChecked;
-    private static boolean nativeOk;
 
     private static long findBase() {
         try {
@@ -389,28 +412,70 @@ public class SaveButton {
         return false;
     }
 
-    // Disponivel somente se o patch esta no libil2cpp.so carregado e o byte de flag e gravavel.
-    private static synchronized boolean nativeSkipAvailable() {
-        if (nativeChecked) return nativeOk;
-        nativeChecked = true;
+    // libil2cpp.so so aparece em /proc/self/maps depois que o Unity inicia: por isso nada de negativo e cacheado.
+    private static synchronized boolean nativeInit() {
+        if (il2Base != 0L && unsafe != null) return true;
         try {
-            il2Base = findBase();
-            if (il2Base == 0L) return false;
+            long base = findBase();
+            if (base == 0L) return false;
             Class<?> uc = Class.forName("sun.misc.Unsafe");
             java.lang.reflect.Field f = uc.getDeclaredField("theUnsafe");
             f.setAccessible(true);
             unsafe = f.get(null);
             uPutByte = uc.getMethod("putByte", long.class, byte.class);
-            int op = (Integer) uc.getMethod("getInt", long.class).invoke(unsafe, il2Base + HOOK_VA);
-            nativeOk = (op == HOOK_OPCODE) && writable(il2Base + FLAG_VA);
+            uGetInt = uc.getMethod("getInt", long.class);
+            il2Base = base;
+            return true;
         } catch (Throwable e) {
-            nativeOk = false;
+            unsafe = null;
+            il2Base = 0L;
+            return false;
         }
-        return nativeOk;
+    }
+
+    private static boolean hookPresent(long hookVa, int opcode, long flagVa) {
+        try {
+            if (!nativeInit()) return false;
+            int op = (Integer) uGetInt.invoke(unsafe, il2Base + hookVa);
+            return op == opcode && writable(il2Base + flagVa);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static boolean nativeSkipAvailable() {
+        return hookPresent(HOOK_VA, HOOK_OPCODE, FLAG_VA);
+    }
+
+    private static boolean nativeDebugAvailable() {
+        return hookPresent(DBG_HOOK_VA, DBG_HOOK_OPCODE, DBG_FLAG_VA);
+    }
+
+    private static void setFlag(long flagVa, boolean on) throws Exception {
+        uPutByte.invoke(unsafe, il2Base + flagVa, Byte.valueOf((byte) (on ? 1 : 0)));
     }
 
     private static void setNativeSkip(boolean on) throws Exception {
-        uPutByte.invoke(unsafe, il2Base + FLAG_VA, Byte.valueOf((byte) (on ? 1 : 0)));
+        setFlag(FLAG_VA, on);
+    }
+
+    // Modo debug da cidade: liga o byte de flag; os botoes de debug aparecem quando a cidade carregar de novo.
+    private static void applyDebugFlag(final Activity a, final boolean on, final int triesLeft) {
+        if (nativeDebugAvailable()) {
+            try {
+                setFlag(DBG_FLAG_VA, on);
+            } catch (Throwable e) {
+                toast(a, "Erro no modo debug: " + e);
+            }
+            return;
+        }
+        if (triesLeft > 0) {
+            H.postDelayed(new Runnable() {
+                public void run() {
+                    applyDebugFlag(a, on, triesLeft - 1);
+                }
+            }, 2000);
+        }
     }
 
     // ------------------------------------------------------ pular dialogos (toque)
@@ -701,7 +766,8 @@ public class SaveButton {
                 sb.append("Erro ao ler o historico: ").append(e).append("\n");
             }
         }
-        sb.append("\nPulo de dialogos nativo: ").append(nativeSkipAvailable() ? "disponivel" : "indisponivel").append("\n");
+        sb.append("\nPulo de dialogos nativo: ").append(nativeSkipAvailable() ? "disponivel" : "indisponivel");
+        sb.append("\nModo debug da cidade: ").append(nativeDebugAvailable() ? "disponivel" : "indisponivel").append("\n");
         sb.append("\nLog da execucao anterior:\n").append(logTail());
         String java = readText(new File(diagBase(a), "crash_java.txt"));
         if (java.length() > 0) {
