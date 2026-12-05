@@ -1,0 +1,177 @@
+name: Listar personagens
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/list-chars.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  chars:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Baixar o APK e o OBB (release "base")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download base -R "$GITHUB_REPOSITORY" -p game.apk
+          gh release download base -R "$GITHUB_REPOSITORY" -p 'main.1151.com.turner.ttgfigures.obb*'
+          mv main.1151.com.turner.ttgfigures.obb* game.obb
+          ls -la game.apk game.obb
+
+      - name: Montar a pasta Data (APK + OBB) e juntar os arquivos .splitN
+        run: |
+          mkdir Data tmp_apk tmp_obb
+          unzip -q -o game.apk 'assets/bin/Data/*' -d tmp_apk
+          unzip -q -o game.obb 'assets/bin/Data/*' -d tmp_obb
+          cp -r tmp_apk/assets/bin/Data/. Data/
+          cp -r tmp_obb/assets/bin/Data/. Data/
+          rm -rf tmp_apk tmp_obb
+          cat > join_splits.py << 'EOF'
+          import pathlib
+          import re
+
+          d = pathlib.Path("Data")
+          groups = {}
+          for p in d.rglob("*"):
+              m = re.match(r"(.+)\.split(\d+)$", p.name)
+              if p.is_file() and m:
+                  groups.setdefault((p.parent, m.group(1)), []).append((int(m.group(2)), p))
+          for (parent, base), parts in groups.items():
+              with open(parent / base, "wb") as w:
+                  for _, p in sorted(parts):
+                      w.write(p.read_bytes())
+              for _, p in parts:
+                  p.unlink()
+          print("arquivos .split juntados:", len(groups))
+          EOF
+          python3 join_splits.py
+          du -sh Data
+          ls Data | wc -l
+
+      - name: Instalar o UnityPy
+        run: pip install UnityPy pillow
+
+      - name: Listar os personagens dos dados do jogo
+        run: |
+          cat > list_chars.py << 'EOF'
+          import os
+          import re
+          import struct
+          import time
+
+          import UnityPy
+
+          OUT = "out"
+          os.makedirs(OUT + "/defs", exist_ok=True)
+          rep = open(OUT + "/personagens.txt", "w", encoding="utf-8")
+
+
+          def say(*a):
+              s = " ".join(str(x) for x in a)
+              print(s, flush=True)
+              rep.write(s + "\n")
+              rep.flush()
+
+
+          t0 = time.time()
+          env = UnityPy.load("Data")
+          objs = list(env.objects)
+          say("arquivos:", len(env.files), "| objetos:", len(objs))
+
+
+          def base(x):
+              return os.path.basename(str(x))
+
+
+          script_name = {}
+          for o in objs:
+              if o.type.name == "MonoScript":
+                  try:
+                      script_name[(base(o.assets_file.name), o.path_id)] = o.read().m_ClassName
+                  except Exception:
+                      pass
+
+
+          def resolve(sf, fid, pid):
+              if fid == 0:
+                  return base(sf.name), pid
+              try:
+                  return base(sf.externals[fid - 1].path), pid
+              except Exception:
+                  return None, pid
+
+
+          def mono_class(o):
+              try:
+                  raw = o.get_raw_data()
+                  sfid, spid = struct.unpack_from("<iq", raw, 16)
+                  return script_name.get(resolve(o.assets_file, sfid, spid))
+              except Exception:
+                  return None
+
+
+          def strings(raw, minlen=3, limit=12):
+              out = []
+              for m in re.finditer(rb"[ -~]{%d,}" % minlen, raw):
+                  s = m.group(0).decode("ascii")
+                  if any(c.isalpha() for c in s) and s not in out:
+                      out.append(s)
+                  if len(out) >= limit:
+                      break
+              return out
+
+
+          # 1) ids referenciados pelo CharacterDatabase (lista _characters de PPtr)
+          in_db = set()
+          db_file = None
+          for o in objs:
+              if o.type.name == "MonoBehaviour" and mono_class(o) == "CharacterDatabase":
+                  raw = o.get_raw_data()
+                  n = struct.unpack_from("<i", raw, 28)[0]
+                  off = (32 + n + 3) & ~3
+                  cnt = struct.unpack_from("<i", raw, off)[0]
+                  db_file = base(o.assets_file.name)
+                  for k in range(cnt):
+                      fid, pid = struct.unpack_from("<iq", raw, off + 4 + 12 * k)
+                      in_db.add((db_file if fid == 0 else str(fid), pid))
+                  say("CharacterDatabase em", db_file, "| entradas na lista:", cnt)
+
+          # 2) todas as CharacterDefinition
+          rows = []
+          for o in objs:
+              if o.type.name != "MonoBehaviour" or mono_class(o) != "CharacterDefinition":
+                  continue
+              raw = o.get_raw_data()
+              f = base(o.assets_file.name)
+              mark = "sim" if (f, o.path_id) in in_db else "NAO"
+              with open("%s/defs/%s_%d.bin" % (OUT, f[:12], o.path_id), "wb") as w:
+                  w.write(bytes(raw))
+              rows.append((o.path_id, f, mark, len(raw), strings(raw)))
+          say("CharacterDefinition encontrados:", len(rows), "| fora do banco:", sum(1 for r in rows if r[2] == "NAO"))
+          say("")
+          say("pid | arquivo | no_banco | bytes | textos")
+          for pid, f, mark, size, st in sorted(rows):
+              say("%4d | %s | %s | %d | %s" % (pid, f[:12], mark, size, " | ".join(st[:6])))
+          say("pronto em", round(time.time() - t0), "s")
+          EOF
+          python3 list_chars.py
+
+      - name: Empacotar o resultado
+        if: always()
+        run: |
+          test -d out && zip -r -q personagens.zip out
+          ls -la personagens.zip
+
+      - name: Publicar o personagens.zip na release "base"
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload base personagens.zip -R "$GITHUB_REPOSITORY" --clobber
