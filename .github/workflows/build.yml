@@ -55,22 +55,33 @@ jobs:
           sha256sum unity_a16_fix.py
           python3 unity_a16_fix.py tt
 
-      - name: Pular dialogos nativo (patch no libil2cpp.so arm64, v1.2.7)
+      - name: Patches nativos (pular dialogos e modo debug) no libil2cpp.so arm64, v1.2.7
         run: |
-          cat > patch_skip.py << 'EOF'
+          cat > patch_native.py << 'EOF'
           import struct
           import sys
 
-          # Pular dialogos (nativo): libil2cpp.so do Teeny Titans v1.2.7, arm64.
-          # Alvo: DialogueTree.<ProcessDialogue>c__IteratorB.MoveNext, estado 7 (espera o toque para avancar).
-          # A chamada Input.GetMouseButtonDown(0) passa a desviar para um trecho no fim do codigo que devolve
-          # "tocou" quando um byte de flag (ligado pelo menu em tempo de execucao) vale 1.
-          HOOK_VA = 0x5F080C
-          RET_VA = 0x5F0810
-          CAVE_VA = 0x1611C40   # folga de zeros depois do ultimo byte de codigo
-          FLAG_VA = 0x18C1540   # byte depois do fim do .bss (pagina ja mapeada, sem uso pelo programa)
-          EXPECT = {0x5F0808: 0xAA1F03E2, 0x5F080C: 0x941E1385, 0x5F0810: 0x360000E0}
-          CALL_TARGET = 0xD75620  # UnityEngine.Input.GetMouseButtonDown
+          # Patches nativos no libil2cpp.so do Teeny Titans v1.2.7 (arm64).
+          #  1) Pular dialogos: DialogueTree.<ProcessDialogue>c__IteratorB.MoveNext espera o toque chamando
+          #     Input.GetMouseButtonDown(0); com o byte de flag ligado pelo menu, a espera passa direto.
+          #  2) Modo debug da cidade: CityController.ShowDebugButtons(bool show) guarda "show" em w22; com o byte
+          #     de flag ligado, "show" vira true e os botoes de debug da cidade aparecem.
+          # Cada patch usa um trecho de zeros livre no fim do codigo e um byte de flag logo apos o .bss.
+
+          SKIP = dict(
+              nome="pular dialogos", hook=0x5F080C, ret=0x5F0810, cave=0x1611C40, flag=0x18C1540,
+              expect={0x5F0808: 0xAA1F03E2, 0x5F080C: 0x941E1385, 0x5F0810: 0x360000E0}, call=0xD75620)
+          DEBUG = dict(
+              nome="modo debug da cidade", hook=0x675C04, ret=0x675C08, cave=0x1611C60, flag=0x18C1541,
+              expect={0x675C00: 0x395EFE88, 0x675C04: 0x2A0103F6, 0x675C08: 0xAA0003F3})
+
+
+          class Skip(Exception):
+              pass
+
+
+          def sx(v, bits):
+              return v - (1 << bits) if v & (1 << (bits - 1)) else v
 
 
           def enc_b(pc, target, link=False):
@@ -96,22 +107,20 @@ jobs:
               return 0x34000000 | (((d // 4) & 0x7FFFF) << 5) | rt
 
 
-          MOV_W0_1 = 0x320003E0  # orr w0, wzr, #1 (mesma forma que o compilador usa para mov w0, #1)
+          def enc_mov1(rd):  # orr wd, wzr, #1  (forma que o compilador usa para mov wd, #1)
+              return 0x320003E0 | rd
 
 
-          def sx(v, bits):
-              return v - (1 << bits) if v & (1 << (bits - 1)) else v
-
-
-          def skip(msg):
-              print("NAO APLICADO:", msg)
-              sys.exit(0)
+          def dec_adrp(word, pc):
+              imm = sx((((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3), 21)
+              return ((pc >> 12) + imm) << 12
 
 
           path = sys.argv[1]
           data = bytearray(open(path, "rb").read())
           if data[:4] != b"\x7fELF" or data[4] != 2 or struct.unpack_from("<H", data, 0x12)[0] != 183:
-              skip("nao e um ELF arm64")
+              print("NAO APLICADO: nao e um ELF arm64")
+              sys.exit(0)
           phoff, = struct.unpack_from("<Q", data, 0x20)
           phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
           loads = []
@@ -119,6 +128,8 @@ jobs:
               t, fl, off, va, pa, fs, ms, al = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
               if t == 1:
                   loads.append((fl, off, va, fs, ms))
+          text = [l for l in loads if l[0] & 1][0]
+          rw = [l for l in loads if l[0] == 6][-1]
 
 
           def v2o(va):
@@ -133,72 +144,109 @@ jobs:
               return None if o is None else struct.unpack_from("<I", data, o)[0]
 
 
-          # 1) versao certa da biblioteca? (bytes ao redor do ponto de patch)
-          for va, val in EXPECT.items():
-              if w(va) != val:
-                  skip("a biblioteca nao e a versao esperada (0x%x tem %s)" % (va, None if w(va) is None else "%08x" % w(va)))
+          def check_common(p, size):
+              for va, val in p["expect"].items():
+                  if w(va) != val:
+                      raise Skip("a biblioteca nao e a versao esperada (0x%x)" % va)
+              text_end = text[2] + text[3]
+              cave_off = text[1] + p["cave"] - text[2]
+              if not (text_end <= p["cave"] and p["cave"] + size <= ((text_end + 0xFFF) & ~0xFFF)):
+                  raise Skip("o trecho livre nao cabe depois do codigo")
+              if any(data[cave_off:cave_off + size]):
+                  raise Skip("o trecho livre nao esta zerado")
+              rw_end = rw[2] + rw[4]
+              if not (rw_end <= p["flag"] < ((rw_end + 0xFFF) & ~0xFFF)):
+                  raise Skip("o byte de flag esta fora da pagina esperada")
+              return cave_off
 
-          # 2) autoteste dos codificadores contra instrucoes reais da propria biblioteca
-          tests = [
-              (enc_adrp(8, 0x5F0898, 0x1792000), w(0x5F0898), "adrp"),
-              (enc_ldrb(8, 20, 0x394), w(0x5F056C), "ldrb"),
-              (enc_cbz(21, 0x5F0648, 0x5F11F0), w(0x5F0648), "cbz"),
-              (MOV_W0_1, w(0x5F1FC4), "mov w0,#1"),
-          ]
-          orig_bl = w(HOOK_VA)
-          target = HOOK_VA + sx(orig_bl & 0x3FFFFFF, 26) * 4
-          tests.append((enc_b(HOOK_VA, target, True), orig_bl, "bl"))
-          tests.append((enc_b(0x5F1F84, 0x5F1FA0), w(0x5F1F84), "b"))
-          for got, want, name in tests:
-              if got != want:
-                  skip("autoteste do codificador falhou em %s (%08x != %08x)" % (name, got, want))
-          if target != CALL_TARGET:
-              skip("alvo da chamada inesperado: 0x%x" % target)
 
-          # 3) o trecho livre e o byte de flag estao onde esperado?
-          text = [l for l in loads if l[0] & 1]  # executavel
-          rw = [l for l in loads if l[0] == 6][-1]
-          text_end = text[0][2] + text[0][3]
-          cave_off = text[0][1] + CAVE_VA - text[0][2]
-          if not (text_end <= CAVE_VA and CAVE_VA + 28 <= ((text_end + 0xFFF) & ~0xFFF)):
-              skip("o trecho livre nao cabe depois do codigo")
-          if any(data[cave_off:cave_off + 28]):
-              skip("o trecho livre nao esta zerado")
-          rw_end = rw[2] + rw[4]
-          if not (rw_end <= FLAG_VA < ((rw_end + 0xFFF) & ~0xFFF)):
-              skip("o byte de flag esta fora da pagina esperada")
+          def selftest():
+              # compara os codificadores com instrucoes reais da propria biblioteca
+              bl = w(SKIP["hook"])
+              target = SKIP["hook"] + sx(bl & 0x3FFFFFF, 26) * 4
+              tests = [
+                  (enc_adrp(8, 0x5F0898, 0x1792000), w(0x5F0898), "adrp"),
+                  (enc_adrp(20, 0x675BFC, dec_adrp(w(0x675BFC), 0x675BFC)), w(0x675BFC), "adrp x20"),
+                  (enc_ldrb(8, 20, 0x394), w(0x5F056C), "ldrb"),
+                  (enc_cbz(21, 0x5F0648, 0x5F11F0), w(0x5F0648), "cbz"),
+                  (enc_mov1(0), w(0x5F1FC4), "mov w0,#1"),
+                  (enc_mov1(8), w(0x675C20), "mov w8,#1"),
+                  (enc_b(SKIP["hook"], target, True), bl, "bl"),
+                  (enc_b(0x5F1F84, 0x5F1FA0), w(0x5F1F84), "b"),
+              ]
+              for got, want, name in tests:
+                  if want is None or got != want:
+                      raise Skip("autoteste do codificador falhou em %s" % name)
+              if target != SKIP["call"]:
+                  raise Skip("alvo da chamada inesperado: 0x%x" % target)
 
-          # 4) monta o trecho e o desvio
-          cave = [
-              enc_adrp(8, CAVE_VA, FLAG_VA),                 # adrp x8, flag
-              enc_ldrb(8, 8, FLAG_VA & 0xFFF),               # ldrb w8, [x8, #flag]
-              enc_cbz(8, CAVE_VA + 8, CAVE_VA + 20),         # cbz  w8, chamada_original
-              MOV_W0_1,                                      # mov  w0, #1   (tocou)
-              enc_b(CAVE_VA + 16, RET_VA),                   # b    volta
-              enc_b(CAVE_VA + 20, CALL_TARGET, link=True),   # bl   Input.GetMouseButtonDown (original)
-              enc_b(CAVE_VA + 24, RET_VA),                   # b    volta
-          ]
-          hook = enc_b(HOOK_VA, CAVE_VA)
-          struct.pack_into("<7I", data, cave_off, *cave)
-          struct.pack_into("<I", data, v2o(HOOK_VA), hook)
-          open(path, "wb").write(data)
-          print("APLICADO em", path)
-          print("HOOK_OPCODE = 0x%08X  (b 0x%X)" % (hook, CAVE_VA))
-          print("CAVE_VA = 0x%X  FLAG_VA = 0x%X" % (CAVE_VA, FLAG_VA))
 
-          # 5) conferencia visual com o capstone, se estiver instalado
+          def apply_skip():
+              p = SKIP
+              cave_off = check_common(p, 28)
+              c = p["cave"]
+              words = [
+                  enc_adrp(8, c, p["flag"]),
+                  enc_ldrb(8, 8, p["flag"] & 0xFFF),
+                  enc_cbz(8, c + 8, c + 20),
+                  enc_mov1(0),
+                  enc_b(c + 16, p["ret"]),
+                  enc_b(c + 20, p["call"], link=True),
+                  enc_b(c + 24, p["ret"]),
+              ]
+              struct.pack_into("<7I", data, cave_off, *words)
+              hook = enc_b(p["hook"], c)
+              struct.pack_into("<I", data, v2o(p["hook"]), hook)
+              return hook
+
+
+          def apply_debug():
+              p = DEBUG
+              cave_off = check_common(p, 24)
+              c = p["cave"]
+              words = [
+                  0x2A0103F6,                               # mov  w22, w1          (instrucao original)
+                  enc_adrp(9, c + 4, p["flag"]),            # adrp x9, flag
+                  enc_ldrb(9, 9, p["flag"] & 0xFFF),        # ldrb w9, [x9, #flag]
+                  enc_cbz(9, c + 12, c + 20),               # cbz  w9, fim
+                  enc_mov1(22),                             # mov  w22, #1          (show = true)
+                  enc_b(c + 20, p["ret"]),                  # b    volta
+              ]
+              struct.pack_into("<6I", data, cave_off, *words)
+              hook = enc_b(p["hook"], c)
+              struct.pack_into("<I", data, v2o(p["hook"]), hook)
+              return hook
+
+
+          try:
+              selftest()
+          except Skip as e:
+              print("NAO APLICADO:", e)
+              sys.exit(0)
+
+          applied = 0
+          for fn, p in ((apply_skip, SKIP), (apply_debug, DEBUG)):
+              try:
+                  hook = fn()
+                  applied += 1
+                  print("APLICADO %s | HOOK_OPCODE = 0x%08X | CAVE = 0x%X | FLAG = 0x%X" % (p["nome"], hook, p["cave"], p["flag"]))
+              except Skip as e:
+                  print("NAO APLICADO (%s): %s" % (p["nome"], e))
+          if applied:
+              open(path, "wb").write(data)
           try:
               from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
               md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-              for va in (HOOK_VA,):
-                  for i in md.disasm(bytes(data[v2o(va):v2o(va) + 4]), va):
-                      print("  %x: %s %s" % (i.address, i.mnemonic, i.op_str))
-              for i in md.disasm(bytes(data[cave_off:cave_off + 28]), CAVE_VA):
-                  print("  %x: %s %s" % (i.address, i.mnemonic, i.op_str))
+              for p, size in ((SKIP, 28), (DEBUG, 24)):
+                  if w(p["hook"]) is not None and (w(p["hook"]) >> 26) == 0b000101:
+                      for va, n in ((p["hook"], 4), (p["cave"], size)):
+                          o = v2o(va) if v2o(va) is not None else text[1] + va - text[2]
+                          for i in md.disasm(bytes(data[o:o + n]), va):
+                              print("  %x: %s %s" % (i.address, i.mnemonic, i.op_str))
           except ImportError:
               print("(capstone ausente: sem conferencia visual)")
           EOF
-          python3 patch_skip.py tt/lib/arm64-v8a/libil2cpp.so
+          python3 patch_native.py tt/lib/arm64-v8a/libil2cpp.so
 
       - name: Recompilar e adicionar o dex do botão
         run: |
