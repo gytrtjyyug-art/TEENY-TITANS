@@ -1,0 +1,298 @@
+name: Extrair Robin
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/extract-robin.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  robin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Baixar o APK e o OBB (release "base")
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download base -R "$GITHUB_REPOSITORY" -p game.apk
+          gh release download base -R "$GITHUB_REPOSITORY" -p 'main.1151.com.turner.ttgfigures.obb*'
+          mv main.1151.com.turner.ttgfigures.obb* game.obb
+          ls -la game.apk game.obb
+
+      - name: Montar a pasta Data (APK + OBB) e juntar os arquivos .splitN
+        run: |
+          mkdir Data tmp_apk tmp_obb
+          unzip -q -o game.apk 'assets/bin/Data/*' -d tmp_apk
+          unzip -q -o game.obb 'assets/bin/Data/*' -d tmp_obb
+          cp -r tmp_apk/assets/bin/Data/. Data/
+          cp -r tmp_obb/assets/bin/Data/. Data/
+          rm -rf tmp_apk tmp_obb
+          cat > join_splits.py << 'EOF'
+          import pathlib
+          import re
+
+          d = pathlib.Path("Data")
+          groups = {}
+          for p in d.rglob("*"):
+              m = re.match(r"(.+)\.split(\d+)$", p.name)
+              if p.is_file() and m:
+                  groups.setdefault((p.parent, m.group(1)), []).append((int(m.group(2)), p))
+          for (parent, base), parts in groups.items():
+              with open(parent / base, "wb") as w:
+                  for _, p in sorted(parts):
+                      w.write(p.read_bytes())
+              for _, p in parts:
+                  p.unlink()
+          print("arquivos .split juntados:", len(groups))
+          EOF
+          python3 join_splits.py
+          du -sh Data
+          ls Data | wc -l
+
+      - name: Instalar o UnityPy
+        run: pip install UnityPy pillow
+
+      - name: Extrair texturas, modelos e estrutura do Robin
+        run: |
+          cat > extract_robin.py << 'EOF'
+          import copy
+          import os
+          import re
+          import struct
+          import time
+          import traceback
+
+          import UnityPy
+
+          OUT = "out"
+          os.makedirs(OUT + "/texturas_robin", exist_ok=True)
+          os.makedirs(OUT + "/modelos_robin", exist_ok=True)
+          rep = open(OUT + "/robin.txt", "w", encoding="utf-8")
+
+
+          def say(*a):
+              s = " ".join(str(x) for x in a)
+              print(s, flush=True)
+              rep.write(s + "\n")
+              rep.flush()
+
+
+          def safe(titulo):
+              def deco(fn):
+                  def run():
+                      say("")
+                      say("=== " + titulo)
+                      try:
+                          fn()
+                      except Exception:
+                          say("ERRO nesta etapa:")
+                          say(traceback.format_exc()[-900:])
+                  return run
+              return deco
+
+
+          t0 = time.time()
+          env = UnityPy.load("Data")
+          objs = list(env.objects)
+          say("arquivos:", len(env.files), "| objetos:", len(objs))
+
+
+          def base(x):
+              return os.path.basename(str(x))
+
+
+          files_by_name = {}
+          for k, f in env.files.items():
+              files_by_name[base(k)] = f
+
+
+          def ptr(p):
+              fid = getattr(p, "file_id", getattr(p, "m_FileID", 0))
+              pid = getattr(p, "path_id", getattr(p, "m_PathID", 0))
+              return fid, pid
+
+
+          def deref(sf, fid, pid):
+              if fid == 0:
+                  return sf.objects.get(pid)
+              try:
+                  other = files_by_name.get(base(sf.externals[fid - 1].path))
+                  return other.objects.get(pid) if other else None
+              except Exception:
+                  return None
+
+
+          @safe("1) Texturas do Robin (PNG)")
+          def texturas():
+              n = 0
+              for o in objs:
+                  if o.type.name != "Texture2D":
+                      continue
+                  d = o.read()
+                  if re.search(r"robin", str(d.m_Name), re.I):
+                      fn = re.sub(r"[^A-Za-z0-9_.-]", "_", str(d.m_Name))
+                      d.image.save("%s/texturas_robin/%s_%d.png" % (OUT, fn, o.path_id))
+                      say("  %s  %dx%d  formato %s  (%s #%d)" % (d.m_Name, d.m_Width, d.m_Height, d.m_TextureFormat, base(o.assets_file.name)[:12], o.path_id))
+                      n += 1
+              say("texturas salvas:", n)
+
+
+          @safe("2) Modelos (Mesh) do Robin em OBJ")
+          def modelos():
+              n = 0
+              for o in objs:
+                  if o.type.name != "Mesh":
+                      continue
+                  d = o.read()
+                  if re.search(r"robin", str(d.m_Name), re.I):
+                      fn = re.sub(r"[^A-Za-z0-9_.-]", "_", str(d.m_Name))
+                      with open("%s/modelos_robin/%s_%d.obj" % (OUT, fn, o.path_id), "w", encoding="utf-8") as f:
+                          f.write(d.export())
+                      say("  %s (%s #%d)" % (d.m_Name, base(o.assets_file.name)[:12], o.path_id))
+                      n += 1
+              say("malhas salvas:", n)
+
+
+          container = []  # (caminho, arquivo, fid, pid)
+
+
+          @safe("3) Recursos de personagem (ResourceManager)")
+          def recursos():
+              for o in objs:
+                  if o.type.name != "ResourceManager":
+                      continue
+                  raw = o.get_raw_data()
+                  cnt = struct.unpack_from("<i", raw, 0)[0]
+                  off = 4
+                  for _ in range(cnt):
+                      n = struct.unpack_from("<i", raw, off)[0]
+                      path = raw[off + 4:off + 4 + n].decode("utf-8", "replace")
+                      off = (off + 4 + n + 3) & ~3
+                      fid, pid = struct.unpack_from("<iq", raw, off)
+                      off += 12
+                      container.append((path, base(o.assets_file.name), fid, pid))
+                  say("entradas no ResourceManager:", len(container), "em", base(o.assets_file.name))
+              for path, f, fid, pid in container:
+                  if path.lower().startswith("prefabs/characters/") and re.search(r"robin", path, re.I):
+                      say("  %s -> fid %d pid %d" % (path, fid, pid))
+              n = sum(1 for c in container if c[0].lower().startswith("prefabs/characters/"))
+              say("prefabs de personagem registrados:", n)
+
+
+          @safe("4) Estrutura do prefab de batalha do Robin (arvore de objetos)")
+          def arvore():
+              alvo = [c for c in container if c[0].lower() == "prefabs/characters/battle/robin"]
+              if not alvo:
+                  say("prefab nao encontrado no ResourceManager")
+                  return
+              path, fname, fid, pid = alvo[0]
+              sf = files_by_name.get(fname)
+              go = deref(sf, fid, pid) if sf else None
+              if go is None:
+                  say("nao consegui resolver o prefab")
+                  return
+
+              def comps(o):
+                  raw = o.get_raw_data()
+                  n = struct.unpack_from("<i", raw, 0)[0]
+                  out = []
+                  for k in range(n):
+                      cf, cp = struct.unpack_from("<iq", raw, 4 + 12 * k)
+                      out.append(deref(o.assets_file, cf, cp))
+                  return out
+
+              def walk(goobj, depth):
+                  d = goobj.read()
+                  cs = comps(goobj)
+                  tipos = [c.type.name if c is not None else "?" for c in cs]
+                  say("%s%s  [%s]" % ("  " * depth, d.m_Name, ", ".join(tipos)))
+                  for c in cs:
+                      if c is None:
+                          continue
+                      if c.type.name in ("SkinnedMeshRenderer", "MeshRenderer"):
+                          try:
+                              r = c.read()
+                              for m in r.m_Materials:
+                                  mf, mp = ptr(m)
+                                  mo = deref(c.assets_file, mf, mp)
+                                  if mo is not None:
+                                      md = mo.read()
+                                      say("%s    material: %s (#%d)" % ("  " * depth, md.m_Name, mp))
+                          except Exception as e:
+                              say("%s    (renderer: %s)" % ("  " * depth, type(e).__name__))
+                      if c.type.name == "Transform":
+                          raw = c.get_raw_data()
+                          # m_GameObject(12) m_LocalRotation(16) m_LocalPosition(12) m_LocalScale(12) m_Children
+                          nch = struct.unpack_from("<i", raw, 52)[0]
+                          if 0 < nch < 200 and depth < 8:
+                              for k in range(nch):
+                                  cf, cp = struct.unpack_from("<iq", raw, 56 + 12 * k)
+                                  tr = deref(c.assets_file, cf, cp)
+                                  if tr is None:
+                                      continue
+                                  gf, gp = struct.unpack_from("<iq", tr.get_raw_data(), 0)
+                                  child = deref(tr.assets_file, gf, gp)
+                                  if child is not None:
+                                      walk(child, depth + 1)
+
+              walk(go, 0)
+
+
+          @safe("5) Teste: dá para criar um objeto novo nos arquivos do jogo? (clone de uma textura)")
+          def clone_test():
+              alvo = None
+              for o in objs:
+                  if o.type.name == "Texture2D":
+                      d = o.read()
+                      if re.search(r"robin", str(d.m_Name), re.I):
+                          alvo = o
+                          break
+              if alvo is None:
+                  say("sem textura de teste")
+                  return
+              sf = alvo.assets_file
+              novo_id = max(sf.objects) + 1000
+              clone = copy.copy(alvo)
+              clone.path_id = novo_id
+              sf.objects[novo_id] = clone
+              data = sf.save()
+              caminho = OUT + "/teste_clone.bin"
+              with open(caminho, "wb") as f:
+                  f.write(data)
+              say("arquivo regravado:", len(data), "bytes (original:", len(alvo.get_raw_data()), "bytes de objeto)")
+              env2 = UnityPy.load(caminho)
+              ids = [o.path_id for o in env2.objects]
+              say("clone presente apos reabrir:", novo_id in ids, "| objetos no arquivo regravado:", len(ids))
+              novo = [o for o in env2.objects if o.path_id == novo_id]
+              if novo:
+                  say("clone legivel como textura:", novo[0].read().m_Name)
+
+
+          texturas()
+          modelos()
+          recursos()
+          arvore()
+          clone_test()
+          say("")
+          say("pronto em", round(time.time() - t0), "s")
+          EOF
+          python3 extract_robin.py
+
+      - name: Empacotar o resultado
+        if: always()
+        run: |
+          test -d out && zip -r -q robin.zip out
+          ls -la robin.zip
+
+      - name: Publicar o robin.zip na release "base"
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload base robin.zip -R "$GITHUB_REPOSITORY" --clobber
