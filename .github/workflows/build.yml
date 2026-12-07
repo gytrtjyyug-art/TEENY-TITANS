@@ -274,6 +274,17 @@ jobs:
           EOF
           python3 patch_native.py tt/lib/arm64-v8a/libil2cpp.so
 
+      - name: Aplicar as mudancas de dados do Rick no APK (se existirem)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download base -p apk_patch.zip 2>/dev/null; then
+            unzip -o -q apk_patch.zip -d tt
+            echo "mudancas do Rick aplicadas no APK"
+          else
+            echo "sem apk_patch.zip na release: nada a aplicar"
+          fi
+
       - name: Recompilar e adicionar o dex do botão
         run: |
           java -jar apktool.jar b tt -o mod.apk
