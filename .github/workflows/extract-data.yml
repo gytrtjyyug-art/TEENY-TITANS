@@ -1,8 +1,12 @@
 name: extract-data
 
 # Extrai APK/OBB do repositorio e gera tabelas (personagens, itens, classes do save).
-# Rode em: Actions > extract-data > Run workflow.
+# Roda sozinho ao commitar este arquivo ou tools/ttg_extract.py, ou manualmente em Actions > extract-data > Run workflow.
 on:
+  push:
+    paths:
+      - '.github/workflows/extract-data.yml'
+      - 'tools/ttg_extract.py'
   workflow_dispatch:
     inputs:
       apk:
