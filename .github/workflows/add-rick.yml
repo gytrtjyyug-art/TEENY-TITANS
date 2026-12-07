@@ -258,8 +258,13 @@ jobs:
                                   continue
                               ext = fsf.externals[mfid - 1]
                               mname = base(ext.path)
-                              menv = UnityPy.load(os.path.join("Data", mname))
-                              msf = next(iter(menv.files.values()))
+                              if mname in mat_cache:
+                                  continue
+                              mpath = os.path.join("Data", mname)
+                              menv = UnityPy.load(mpath)
+                              msf = next(iter(menv.files.values()), None)
+                              if msf is None:
+                                  raise RuntimeError(f"{rotulo}: material {mname} nao carregado de {mpath}")
                               mobj = next(x for x in msf.objects.values() if x.type.name == "Material")
                               md = mobj.read()
                               if "robin" not in str(md.m_Name).lower():
@@ -298,10 +303,13 @@ jobs:
                                   added[nm] = msf.save()
                                   mat_cache[mname] = nm
                                   tex_cache[tname] = nt
-                              for e in fsf.externals:
-                                  if base(e.path) == mname:
-                                      e.path = mat_cache[mname]
-                                      materiais_trocados += 1
+                      # Troca as referencias so depois de ler todos os renderers.
+                      # Assim dois renderers podem usar o mesmo material original.
+                      for e in fsf.externals:
+                          novo_material = mat_cache.get(base(e.path))
+                          if novo_material is not None:
+                              e.path = novo_material
+                              materiais_trocados += 1
                       if not materiais_trocados:
                           raise RuntimeError(f"Nenhum material do Robin foi trocado no prefab {rotulo}")
                       added[novo_f] = fsf.save()
