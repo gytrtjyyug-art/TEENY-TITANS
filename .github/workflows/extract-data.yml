@@ -37,6 +37,21 @@ jobs:
       - name: Instalar dependencias
         run: pip install UnityPy dnfile
 
+      - name: Baixar APK/OBB das Releases (se nao estiverem no repo)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(find . -path ./.git -prune -o -type f \( -iname '*.apk' -o -iname '*.obb' \) -print -quit)" ]; then
+            echo "Nada no repo; procurando nas Releases..."
+            mkdir -p dl
+            for TAG in $(gh release list --limit 50 --json tagName -q '.[].tagName'); do
+              gh release download "$TAG" --dir dl --pattern '*.apk' --pattern '*.obb' --skip-existing 2>/dev/null || true
+              if ls dl/*.apk >/dev/null 2>&1 && ls dl/*.obb >/dev/null 2>&1; then echo "APK e OBB obtidos (ate a release $TAG)"; break; fi
+            done
+            echo "Releases do repositorio:"; gh release list --limit 50 || true
+            ls -lh dl || true
+          fi
+
       - name: Localizar arquivos
         id: find
         run: |
@@ -47,8 +62,8 @@ jobs:
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
           echo "obb=$OBB" >> "$GITHUB_OUTPUT"
           echo "APK: $APK"; echo "OBB: $OBB"
-          ls -lh $APK $OBB 2>/dev/null || true
-          test -n "$APK$OBB" || { echo "Nenhum APK/OBB encontrado"; exit 1; }
+          [ -n "$APK$OBB" ] && ls -lh $APK $OBB
+          test -n "$APK$OBB" || { echo "Nenhum APK/OBB no repo nem nas Releases."; exit 1; }
 
       - name: Extrair
         env:
