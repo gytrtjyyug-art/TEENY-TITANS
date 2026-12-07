@@ -1,0 +1,76 @@
+name: extract-data
+
+# Extrai APK/OBB do repositorio e gera tabelas (personagens, itens, classes do save).
+# Rode em: Actions > extract-data > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      apk:
+        description: "Caminho do APK (vazio = procura *.apk no repo)"
+        required: false
+        default: ""
+      obb:
+        description: "Caminho do OBB (vazio = procura *.obb no repo)"
+        required: false
+        default: ""
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true   # APK/OBB grandes costumam estar no Git LFS
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias
+        run: pip install UnityPy dnfile
+
+      - name: Localizar arquivos
+        id: find
+        run: |
+          APK="${{ github.event.inputs.apk }}"
+          OBB="${{ github.event.inputs.obb }}"
+          if [ -z "$APK" ]; then APK=$(find . -path ./.git -prune -o -type f -iname '*.apk' -print | head -n 1); fi
+          if [ -z "$OBB" ]; then OBB=$(find . -path ./.git -prune -o -type f -iname '*.obb' -print | head -n 1); fi
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "obb=$OBB" >> "$GITHUB_OUTPUT"
+          echo "APK: $APK"; echo "OBB: $OBB"
+          ls -lh $APK $OBB 2>/dev/null || true
+          test -n "$APK$OBB" || { echo "Nenhum APK/OBB encontrado"; exit 1; }
+
+      - name: Extrair
+        env:
+          APK: ${{ steps.find.outputs.apk }}
+          OBB: ${{ steps.find.outputs.obb }}
+        run: |
+          mkdir -p work
+          ARGS=""
+          [ -n "$APK" ] && ARGS="$ARGS $GITHUB_WORKSPACE/$APK"
+          [ -n "$OBB" ] && ARGS="$ARGS $GITHUB_WORKSPACE/$OBB"
+          cd work
+          python "$GITHUB_WORKSPACE/tools/ttg_extract.py" $ARGS
+
+      - name: Resumo na pagina do job
+        run: cat work/ttg_out/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enviar resultado leve (texto e JSON)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ttg-extract-light
+          path: work/ttg_extract_light.zip
+
+      - name: Enviar dados completos de texto
+        uses: actions/upload-artifact@v4
+        with:
+          name: ttg-extract-text
+          path: |
+            work/ttg_out/text
+            work/ttg_out/behaviours
+            work/ttg_out/classes.txt
+            work/ttg_out/unity_index.csv
+          if-no-files-found: ignore
