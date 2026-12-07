@@ -426,6 +426,23 @@ jobs:
           WANT = re.compile(r'^(icon_|portrait|char|figure|fig_|modchip|chip|mod_|item|class|rarity|badge|star)|chip|mod', re.I)
 
 
+          SKIPF = set()
+          NONSER = {'materialInst', 'materialInsts', 'textureInsts', 'normalizedUvs', 'platformSpecificData'}
+          VARIANTS = []
+          for _sk in (frozenset(), frozenset({'materialInst', 'materialInsts', 'textureInsts'}), frozenset(NONSER)):
+              for _as in (True, False):
+                  for _ac in (False, True):
+                      VARIANTS.append((_as, _ac, _sk, f'small={_as} class={_ac} skip={sorted(_sk)}'))
+
+
+          def patch_dump(dump):
+              orig = dump.ser_fields
+              def sf(cname):
+                  return [f for f in orig(cname) if not (cname.startswith('tk2d') and f['name'] in SKIPF)]
+              dump.ser_fields = sf
+              # tambem filtra campos de classes aninhadas (tk2dSpriteDefinition)
+
+
           def crop_box(uvs, W, H):
               us = [p[0] for p in uvs]; vs = [p[1] for p in uvs]
               x0, x1 = min(us) * W, max(us) * W
@@ -444,7 +461,7 @@ jobs:
                   f = Path(f)
                   if zipfile.is_zipfile(f): print('extraindo', f.name, safe_extract(f, work / f.stem))
               files = [p for p in work.rglob('*') if p.is_file() and p.suffix not in SKIP_EXT and 'Managed' not in p.parts]
-              dump = Dump(a.dump)
+              dump = Dump(a.dump); patch_dump(dump)
               objs = list(iter_unity(files)); print('objetos', len(objs))
               by_file = {}; by_pid = defaultdict(set)
               for p, o in objs:
@@ -493,16 +510,29 @@ jobs:
                       print('  textura falhou:', str(e)[:100])
                   tex_cache[key] = (img, tname); return tex_cache[key]
 
-              rows = []; errs = []; ncol = 0; nexp = 0
+              rows = []; errs = []; ncol = 0; nexp = 0; diag = []; used = defaultdict(int)
               for p, o in objs:
                   if o.type.name != 'MonoBehaviour': continue
                   try: raw = o.get_raw_data()
                   except Exception: continue
                   if len(raw) < 40 or class_of(p, raw) != 'tk2dSpriteCollectionData': continue
-                  try:
-                      data, pos, n = decode_mono(dump, 'tk2dSpriteCollectionData', raw)
-                  except Exception as e:
-                      errs.append(f'{Path(p).stem[:8]}/{o.path_id}: {str(e)[:120]}'); continue
+                  data = None; lasterr = ''
+                  for variant in VARIANTS:
+                      SKIPF.clear(); SKIPF.update(variant[2])
+                      try:
+                          d2, pos, n = decode_mono(dump, 'tk2dSpriteCollectionData', raw, variant[0], variant[1])
+                          if n - pos < 4 and d2.get('spriteDefinitions') and all(isinstance(x.get('name'), str) for x in d2['spriteDefinitions'][:5]):
+                              data = d2; used[variant[3]] += 1; break
+                          lasterr = f'sobra {n-pos}'
+                      except Exception as e:
+                          lasterr = str(e)[:100]
+                  SKIPF.clear()
+                  if data is None:
+                      errs.append(f'{Path(p).stem[:8]}/{o.path_id}: {lasterr}')
+                      if len(diag) < 3 and len(raw) < 400000:
+                          (out / 'diag').mkdir(exist_ok=True); diag.append(o.path_id)
+                          (out / 'diag' / f'tk2d_{o.path_id}.bin').write_bytes(raw)
+                      continue
                   ncol += 1
                   cname = data.get('spriteCollectionName') or data.get('assetName') or f'col{o.path_id}'
                   defs = data.get('spriteDefinitions') or []
@@ -530,10 +560,11 @@ jobs:
                       rows.append(row)
               with open(out / 'sprites.csv', 'w', newline='', encoding='utf-8') as fh:
                   w = csv.writer(fh); w.writerow(['colecao', 'id', 'nome', 'textura', 'flipped', 'w', 'h']); w.writerows(rows)
-              L = ['# Sprites', f'- colecoes decodificadas: {ncol}', f'- sprites listadas: {len(rows)}', f'- PNGs exportados: {nexp}', f'- falhas de colecao: {len(errs)}'] + [f'  - {e}' for e in errs[:15]]
+              L = ['# Sprites', f'- colecoes decodificadas: {ncol}', f'- sprites listadas: {len(rows)}', f'- PNGs exportados: {nexp}', f'- falhas de colecao: {len(errs)}', f'- variantes que funcionaram: {dict(used)}'] + [f'  - {e}' for e in errs[:15]]
               (out / 'summary.md').write_text('\n'.join(L), encoding='utf-8')
               with zipfile.ZipFile('ttg_sprites.zip', 'w', zipfile.ZIP_DEFLATED) as z:
                   for f in ['summary.md', 'sprites.csv']: z.write(out / f, f)
+                  for f in (out / 'diag').rglob('*') if (out / 'diag').exists() else []: z.write(f, str(f.relative_to(out)))
                   for f in (out / 'png').rglob('*.png'): z.write(f, str(f.relative_to(out)))
               print('\n'.join(L))
 
