@@ -1,0 +1,437 @@
+name: extract-all
+
+# Extrai TODOS os dados do jogo (personagens, itens, habilidades, NPCs, missoes, niveis...)
+# usando o dump.txt (dump.cs do Il2CppDumper) que ja esta numa Release.
+# Este arquivo ja contem os scripts Python (nao precisa da pasta tools/).
+# Rode em: Actions > extract-all > Run workflow. Resultado: Release "extract-all".
+on:
+  workflow_dispatch:
+    inputs:
+      components:
+        description: "Decodificar tambem componentes das cenas (grande, mais lento)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install UnityPy
+
+      - name: Baixar game.apk, OBB e dump.txt das Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dl
+          for TAG in $(gh release list --limit 50 --json tagName -q '.[].tagName'); do
+            gh release download "$TAG" --dir dl --pattern 'game.apk' --pattern 'main.*.obb' --pattern 'dump.txt' --skip-existing 2>/dev/null || true
+            if [ -f dl/game.apk ] && [ -f dl/dump.txt ] && ls dl/main.*.obb >/dev/null 2>&1; then echo "Tudo obtido (ate $TAG)"; break; fi
+          done
+          ls -lh dl
+          test -f dl/game.apk && test -f dl/dump.txt || { echo "Faltam game.apk e/ou dump.txt nas Releases"; exit 1; }
+
+      - name: Criar scripts em tools/ (embutidos neste workflow)
+        run: |
+          mkdir -p tools
+          cat > tools/ttg_decode.py <<'PYEOF'
+          """Decodificador de MonoBehaviour/ScriptableObject do Unity guiado pelo dump.cs (Il2CppDumper)."""
+          import re, struct
+
+          PRIM = {'bool':('?',1),'byte':('B',1),'sbyte':('b',1),'short':('h',2),'ushort':('H',2),'char':('H',2),
+                  'int':('i',4),'uint':('I',4),'long':('q',8),'ulong':('Q',8),'float':('f',4),'double':('d',8),
+                  'Int32':('i',4),'Single':('f',4),'Boolean':('?',1),'Int64':('q',8),'UInt32':('I',4),'Byte':('B',1)}
+          STRUCTS = {'Vector2':'2f','Vector3':'3f','Vector4':'4f','Quaternion':'4f','Color':'4f','Color32':'4B','Rect':'4f',
+                     'Vector2Int':'2i','Vector3Int':'3i','Bounds':'6f'}
+          PPTR_NAMES = {'GameObject','Transform','RectTransform','Sprite','Texture','Texture2D','Material','AudioClip','AnimationClip',
+            'Mesh','Shader','Font','TextAsset','RuntimeAnimatorController','AnimatorController','Animator','Renderer','Camera',
+            'ScriptableObject','MonoBehaviour','Component','Behaviour','ParticleSystem','AudioSource','Collider','Collider2D',
+            'SpriteRenderer','MeshRenderer','Object','TMP_FontAsset','TMP_Text','TextMeshPro','TextMeshProUGUI','Image','Text','Canvas'}
+          SKIP_TYPES = re.compile(r'^(Dictionary|Action|Func|Predicate|Queue|Stack|HashSet|Comparison|Converter|Delegate|Event|UnityEvent)\b')
+
+          class DecodeError(Exception): pass
+
+          class EnumVal(int):
+              name = None
+
+
+          class Dump:
+              def __init__(self, path):
+                  self.classes = {}
+                  self._parse(path)
+
+              def _parse(self, path):
+                  cur = None; attrs = []; in_fields = False; fattrs = []
+                  hdr = re.compile(r'^(?:public |internal |private |protected )?(?:(?:sealed|abstract|static|new) )*(class|struct|enum|interface) ([^\s:<]+)(?:\s*:\s*([^/]+?))?\s*//\s*TypeDefIndex:\s*(\d+)')
+                  fld = re.compile(r'^\t(public|private|protected|internal)((?: static| const| readonly)*) (.+?) ([A-Za-z_$][\w$<>]*)(?: = [^;]+)?; // 0x')
+                  with open(path, encoding='utf-8', errors='replace') as f:
+                      for line in f:
+                          line = line.rstrip('\n')
+                          if not line.startswith('\t') and line:
+                              if line.startswith('['):
+                                  attrs.append(line); continue
+                              m = hdr.match(line)
+                              if m:
+                                  kind, name, bases, _ = m.groups()
+                                  bl = [b.strip() for b in bases.split(',')] if bases else []
+                                  cur = {'kind':kind,'name':name,'bases':bl,'attrs':attrs,'fields':[]}
+                                  self.classes[name] = cur  # a ultima definicao vence (codigo do jogo vem depois das bibliotecas)
+                                  in_fields = False; attrs = []; continue
+                              if line.startswith('//') : continue
+                              if line.strip() in ('{','}'): 
+                                  if line.strip()=='}': cur=None
+                                  continue
+                              attrs = []
+                              continue
+                          if cur is None: continue
+                          s = line.strip()
+                          if s.startswith('// Fields'): in_fields = True; continue
+                          if s.startswith('// ') and s[3:].split()[0] in ('Properties','Methods','Events','Nested'): in_fields = False; continue
+                          if not in_fields: continue
+                          if s.startswith('['): fattrs.append(s); continue
+                          if cur['kind']=='enum':
+                              me = re.match(r'^\tpublic const \w+ (\w+) = (-?\d+);', line)
+                              if me: cur.setdefault('enum', {})[int(me.group(2))] = me.group(1)
+                          m = fld.match(line)
+                          if m:
+                              vis, mods, typ, name = m.groups()
+                              cur['fields'].append({'vis':vis,'mods':mods,'type':typ.strip(),'name':name,'attrs':fattrs})
+                          fattrs = []
+
+              # -------- serializacao
+              def base_class(self, c):
+                  for b in c['bases']:
+                      bc = self.classes.get(b)
+                      if bc and bc['kind']=='class': return b, bc
+                  return None, None
+
+              def is_pptr(self, name):
+                  seen = 0
+                  while name and seen < 30:
+                      if name in PPTR_NAMES: return True
+                      c = self.classes.get(name)
+                      if not c: return False
+                      name, _ = self.base_class(c); seen += 1
+                  return False
+
+              def ser_fields(self, cname):
+                  chain = []; n = cname; seen = 0
+                  while n and seen < 30:
+                      c = self.classes.get(n)
+                      if not c: break
+                      chain.append(c); n, _ = self.base_class(c); seen += 1
+                  out = []
+                  for c in reversed(chain):
+                      if c['name'] in PPTR_NAMES: continue  # base do Unity
+                      for f in c['fields']:
+                          if 'static' in f['mods'] or 'const' in f['mods'] or 'readonly' in f['mods']: continue
+                          fa = ' '.join(f['attrs'])
+                          if 'NonSerialized' in fa: continue
+                          if f['vis']=='public' or 'SerializeField' in fa:
+                              if SKIP_TYPES.match(f['type']): continue
+                              out.append(f)
+                  return out
+
+          class Reader:
+              def __init__(self, data, dump, align_small=True, align_class=False):
+                  self.d = data; self.p = 0; self.dump = dump; self.align_small = align_small; self.align_class = align_class
+              def need(self, n):
+                  if self.p + n > len(self.d): raise DecodeError(f'fim dos dados em {self.p}+{n}/{len(self.d)}')
+              def align(self): self.p = (self.p + 3) & ~3
+              def unpack(self, fmt):
+                  n = struct.calcsize('<'+fmt); self.need(n)
+                  v = struct.unpack_from('<'+fmt, self.d, self.p); self.p += n
+                  return v[0] if len(v)==1 else list(v)
+              def string(self):
+                  n = self.unpack('i')
+                  if n < 0 or n > 1_000_000: raise DecodeError(f'string invalida len={n} em {self.p}')
+                  self.need(n); s = self.d[self.p:self.p+n].decode('utf-8','replace'); self.p += n; self.align(); return s
+              def pptr(self):
+                  f = self.unpack('i'); pid = self.unpack('q'); return {'fileID':f,'pathID':pid}
+
+              def value(self, typ, depth=0):
+                  if depth > 12: raise DecodeError('profundidade')
+                  typ = typ.strip()
+                  if typ == 'string': return self.string()
+                  if typ in PRIM:
+                      fmt, size = PRIM[typ]; v = self.unpack(fmt)
+                      if size < 4 and self.align_small: self.align()
+                      return v
+                  if typ in STRUCTS: return self.unpack(STRUCTS[typ])
+                  m = re.match(r'^List<(.+)>$', typ) or re.match(r'^(.+)\[\]$', typ)
+                  if m:
+                      inner = m.group(1); n = self.unpack('i')
+                      if n < 0 or n > 200000: raise DecodeError(f'array invalido n={n} em {self.p}')
+                      items = [self.value(inner, depth+1) for _ in range(n)]
+                      self.align(); return items
+                  c = self.dump.classes.get(typ)
+                  if c and c['kind']=='enum':
+                      under = next((f['type'] for f in c['fields'] if f['name']=='value__'), 'int')
+                      v = EnumVal(self.value(under, depth+1)); v.name = c.get('enum', {}).get(int(v))
+                      return v
+                  if typ in PPTR_NAMES or self.dump.is_pptr(typ): return self.pptr()
+                  if c and c['kind'] in ('class','struct'):
+                      r = self.obj(typ, depth+1)
+                      if self.align_class: self.align()
+                      return r
+                  raise DecodeError(f'tipo desconhecido: {typ}')
+
+              def obj(self, cname, depth=0):
+                  out = {}
+                  for f in self.dump.ser_fields(cname):
+                      v = self.value(f['type'], depth+1)
+                      out[f['name']] = int(v) if isinstance(v, EnumVal) else v
+                      if isinstance(v, EnumVal) and v.name: out[f['name']+'__nome'] = v.name
+                  return out
+
+              def mono(self, cname):
+                  """Cabecalho MonoBehaviour/ScriptableObject + campos."""
+                  go = self.pptr(); en = self.unpack('B'); self.align(); sc = self.pptr(); nm = self.string()
+                  return {'_gameObject':go,'_script':sc,'_name':nm,'_enabled':en, **self.obj(cname)}
+
+          def decode_mono(dump, cname, data, align_small=True, align_class=False):
+              r = Reader(data, dump, align_small, align_class)
+              o = r.mono(cname)
+              return o, r.p, len(data)
+          PYEOF
+          cat > tools/ttg_extract_all.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """
+          ttg_extract_all.py - extrai os DADOS do jogo (nao arte/audio) de APK + OBB Unity.
+
+          Uso:
+              pip install UnityPy
+              python ttg_extract_all.py --dump dump.cs --out ttg_all  game.apk main.1151.xxx.obb
+              (opcional) --components   decodifica tambem os componentes das cenas (grande)
+
+          Precisa de ttg_decode.py na mesma pasta e do dump.cs do Il2CppDumper.
+
+          Saida:
+              summary.md                resumo e taxa de sucesso por classe
+              lookups.json              tabelas prontas p/ o editor: {Classe: {uid: campos}}
+              catalogs/<Classe>.csv     uma tabela por classe de definicao (personagens, itens, habilidades...)
+              data/<Classe>/*.json      todos os ScriptableObjects decodificados
+              text/                     TextAssets (dialogos, textos, json embutidos)
+              failures/                 objetos que nao decodificaram (bruto + strings)
+              classes.csv               contagem de MonoBehaviours por classe
+          Nao exporta texturas, audio nem modelos 3D.
+          """
+          import argparse, csv, json, re, struct, sys, zipfile
+          from collections import defaultdict, Counter
+          from pathlib import Path
+          sys.path.insert(0, str(Path(__file__).resolve().parent))
+          from ttg_decode import Dump, decode_mono, Reader
+
+          SKIP_EXT = {'.so','.dll','.png','.jpg','.jpeg','.ogg','.mp3','.wav','.dex','.xml','.arsc','.json','.txt','.meta','.resS','.resource','.ress','.mp4','.ttf','.otf','.pem','.properties','.kotlin_module','.version','.bin.meta'}
+
+
+          def safe_extract(z_path, dest):
+              dest.mkdir(parents=True, exist_ok=True); root = dest.resolve(); n = 0
+              with zipfile.ZipFile(z_path) as z:
+                  for info in z.infolist():
+                      t = (dest / info.filename).resolve()
+                      if t != root and root not in t.parents: continue
+                      z.extract(info, dest); n += 1
+              return n
+
+
+          def san(s, n=60):
+              return re.sub(r'[^\w.\-]+', '_', s or '')[:n] or 'sem_nome'
+
+
+          def strings_of(b, minlen=4):
+              return [s.decode('utf8', 'replace') for s in re.findall(rb'[\x20-\x7e]{%d,}' % minlen, b)]
+
+
+          # ---------------- leitura Unity (isolada, para poder testar com stub) ----------------
+          def iter_unity(files):
+              import UnityPy
+              for p in files:
+                  try:
+                      env = UnityPy.load(str(p))
+                  except Exception:
+                      continue
+                  try:
+                      for obj in env.objects:
+                          yield p, obj
+                  except Exception:
+                      continue
+
+
+          def pptr_at(raw, off):
+              return struct.unpack_from('<iq', raw, off)
+
+
+          def read_script_name(raw, obj):
+              try:
+                  d = obj.read(); n = getattr(d, 'm_ClassName', None)
+                  if n: return n
+              except Exception:
+                  pass
+              try:  # MonoScript cru: m_Name, execOrder, hash128, className
+                  r = Reader(raw, None); r.string(); r.unpack('i'); r.p += 16; return r.string()
+              except Exception:
+                  return None
+
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument('inputs', nargs='+'); ap.add_argument('--dump', required=True)
+              ap.add_argument('--out', default='ttg_all'); ap.add_argument('--components', action='store_true')
+              a = ap.parse_args()
+              out = Path(a.out); out.mkdir(exist_ok=True)
+              work = out / '_src'
+              for f in a.inputs:
+                  f = Path(f)
+                  if zipfile.is_zipfile(f): print(f'extraindo {f.name}: {safe_extract(f, work / f.stem)} arquivos')
+                  else: print('nao e zip:', f)
+              files = [p for p in work.rglob('*') if p.is_file() and p.suffix not in SKIP_EXT and 'Managed' not in p.parts]
+              print('candidatos:', len(files))
+              run(files, Dump(a.dump), out, a.components, iter_unity)
+
+
+          def run(files, dump, out, components, loader):
+              for d in ('data', 'text', 'failures', 'catalogs', 'components'): (out / d).mkdir(exist_ok=True)
+              objs = []
+              for p, o in loader(files):
+                  objs.append((p, o))
+              print('objetos:', len(objs))
+              # 1) MonoScripts -> classe
+              by_file = {}; by_pid = defaultdict(set)
+              for p, o in objs:
+                  if o.type.name != 'MonoScript': continue
+                  try: raw = o.get_raw_data()
+                  except Exception: continue
+                  n = read_script_name(raw, o)
+                  if n:
+                      by_file[(str(p), o.path_id)] = n; by_pid[o.path_id].add(n)
+
+              def class_of(p, o, raw):
+                  fid, pid = pptr_at(raw, 16)
+                  if fid == 0 and (str(p), pid) in by_file: return by_file[(str(p), pid)]
+                  if len(by_pid.get(pid, ())) == 1: return next(iter(by_pid[pid]))
+                  try:  # resolve pelo externals (nome do arquivo referenciado)
+                      ext = o.assets_file.externals[fid - 1].path
+                      base = Path(ext.replace('archive:/', '')).name
+                      for (fp, i), n in by_file.items():
+                          if i == pid and Path(fp).name == base: return n
+                  except Exception: pass
+                  return None
+
+              counts = Counter(); ok = Counter(); fail = Counter(); sample_err = {}
+              lookups = defaultdict(dict); rows = defaultdict(list); comp_files = {}
+              n_text = 0
+              for p, o in objs:
+                  t = o.type.name
+                  if t == 'TextAsset':
+                      try:
+                          d = o.read(); s = d.m_Script
+                          b = s.encode('utf-8', 'surrogateescape') if isinstance(s, str) else bytes(s)
+                          (out / 'text' / f"{san(getattr(d, 'm_Name', ''))}_{Path(p).stem[:8]}_{o.path_id}.txt").write_bytes(b); n_text += 1
+                      except Exception: pass
+                      continue
+                  if t != 'MonoBehaviour': continue
+                  try: raw = o.get_raw_data()
+                  except Exception: continue
+                  if len(raw) < 28: continue
+                  cls = class_of(p, o, raw) or '(sem_classe)'
+                  counts[cls] += 1
+                  go_f, go_p = pptr_at(raw, 0)
+                  is_so = (go_f == 0 and go_p == 0)
+                  if not is_so and not components: continue
+                  if cls not in dump.classes:
+                      fail[cls] += 1; continue
+                  try:
+                      data, pos, n = decode_mono(dump, cls, raw)
+                      if n - pos >= 4: raise ValueError(f'sobraram {n-pos} bytes')
+                  except Exception as e:
+                      fail[cls] += 1; sample_err.setdefault(cls, str(e)[:100])
+                      if is_so:
+                          (out / 'failures' / f'{san(cls)}_{o.path_id}.bin').write_bytes(raw)
+                          (out / 'failures' / f'{san(cls)}_{o.path_id}.txt').write_text('\n'.join(strings_of(raw)), encoding='utf-8')
+                      continue
+                  ok[cls] += 1
+                  name = data.get('_name') or ''
+                  if is_so:
+                      (out / 'data' / san(cls)).mkdir(exist_ok=True)
+                      fn = out / 'data' / san(cls) / f"{san(name)}_{Path(p).stem[:8]}_{o.path_id}.json"
+                      fn.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+                      uid = data.get('_uid', data.get('uid'))
+                      scal = {k: v for k, v in data.items() if not isinstance(v, (list, dict)) and not k.startswith('_g') and k != '_script'}
+                      scal['_pathID'] = o.path_id; scal['_file'] = Path(p).stem[:8]
+                      rows[cls].append(scal)
+                      if uid is not None and cls.endswith(('Definition', 'Data')): lookups[cls][str(uid)] = scal
+                      if cls == 'LevelTable': lookups['LevelTable'] = data
+                  else:
+                      f = comp_files.setdefault(cls, open(out / 'components' / f'{san(cls)}.jsonl', 'w', encoding='utf-8'))
+                      data['_file'] = Path(p).stem[:8]; data['_pathID'] = o.path_id
+                      f.write(json.dumps(data, ensure_ascii=False) + '\n')
+              for f in comp_files.values(): f.close()
+              for cls, rs in rows.items():
+                  cols = []
+                  for r in rs:
+                      for k in r:
+                          if k not in cols: cols.append(k)
+                  with open(out / 'catalogs' / f'{san(cls)}.csv', 'w', newline='', encoding='utf-8') as fh:
+                      w = csv.DictWriter(fh, fieldnames=cols); w.writeheader(); w.writerows(rs)
+              (out / 'lookups.json').write_text(json.dumps(lookups, ensure_ascii=False), encoding='utf-8')
+              with open(out / 'classes.csv', 'w', newline='', encoding='utf-8') as fh:
+                  w = csv.writer(fh); w.writerow(['classe', 'total', 'decodificados', 'falhas'])
+                  for c, n in counts.most_common(): w.writerow([c, n, ok[c], fail[c]])
+              L = ['# Resumo da extracao', '', f'- objetos Unity: {len(objs)}', f'- TextAssets: {n_text}',
+                   f'- MonoBehaviours: {sum(counts.values())} em {len(counts)} classes',
+                   f'- decodificados: {sum(ok.values())} | falhas: {sum(fail.values())}', '', '## Classes decodificadas (ScriptableObjects)']
+              L += [f'- {c}: {ok[c]} ok' + (f', {fail[c]} falhas' if fail[c] else '') for c in sorted(rows)]
+              if sample_err:
+                  L += ['', '## Erros por classe (amostra)'] + [f'- {c}: {e}' for c, e in sample_err.items()]
+              (out / 'summary.md').write_text('\n'.join(L), encoding='utf-8')
+              # zips para enviar
+              for name, pats in (('ttg_all_light.zip', ['summary.md', 'lookups.json', 'classes.csv', 'catalogs']),
+                                 ('ttg_all_full.zip', ['summary.md', 'lookups.json', 'classes.csv', 'catalogs', 'data', 'text', 'failures', 'components'])):
+                  with zipfile.ZipFile(out.parent / name if out.parent != Path('') else Path(name), 'w', zipfile.ZIP_DEFLATED) as z:
+                      for pat in pats:
+                          pth = out / pat
+                          if pth.is_file(): z.write(pth, pat)
+                          elif pth.is_dir():
+                              for f in pth.rglob('*'):
+                                  if f.is_file(): z.write(f, str(f.relative_to(out)))
+              print('\n'.join(L)); print('\nPronto: ttg_all_light.zip e ttg_all_full.zip')
+
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
+
+      - name: Extrair
+        run: |
+          mkdir -p work && cd work
+          EXTRA=""
+          [ "${{ github.event.inputs.components }}" = "true" ] && EXTRA="--components"
+          python ../tools/ttg_extract_all.py --dump ../dl/dump.txt --out ttg_all $EXTRA ../dl/game.apk ../dl/main.*.obb
+          ls -lh *.zip
+
+      - name: Resumo na pagina do job
+        run: cat work/ttg_all/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar na Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: extract-all
+        run: |
+          FILES="work/ttg_all_light.zip work/ttg_all_full.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES --title "Dados extraidos do jogo" \
+              --notes "Gerado pelo workflow extract-all (execucao ${{ github.run_number }}). Envie ttg_all_light.zip."
+          fi
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
