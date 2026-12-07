@@ -188,6 +188,7 @@ jobs:
               def obj(self, cname, depth=0):
                   out = {}
                   for f in self.dump.ser_fields(cname):
+                      if depth == 0 and self.p >= len(self.d): break  # campos publicos nao gravados (NonSerialized) no fim
                       v = self.value(f['type'], depth+1)
                       out[f['name']] = int(v) if isinstance(v, EnumVal) else v
                       if isinstance(v, EnumVal) and v.name: out[f['name']+'__nome'] = v.name
