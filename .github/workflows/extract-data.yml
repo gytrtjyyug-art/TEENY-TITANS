@@ -14,6 +14,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: write   # necessario para criar a Release
+
 jobs:
   extract:
     runs-on: ubuntu-latest
@@ -74,3 +77,25 @@ jobs:
             work/ttg_out/classes.txt
             work/ttg_out/unity_index.csv
           if-no-files-found: ignore
+
+      - name: Zip completo (texto e JSON)
+        run: |
+          cd work/ttg_out
+          zip -r -q ../ttg_extract_full.zip text behaviours classes.txt unity_index.csv report.md il2cpp_strings.txt 2>/dev/null || true
+          ls -lh ../*.zip
+
+      - name: Publicar na Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: extract-latest
+        run: |
+          FILES="work/ttg_extract_light.zip"
+          [ -s work/ttg_extract_full.zip ] && FILES="$FILES work/ttg_extract_full.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES \
+              --title "Extracao do APK/OBB" \
+              --notes "Gerado pelo workflow extract-data (execucao ${{ github.run_number }}). Baixe ttg_extract_light.zip."
+          fi
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
