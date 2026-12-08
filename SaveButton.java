@@ -881,7 +881,9 @@ public class SaveButton {
     // ------------------------------------------------------------- save / load
 
     private static boolean ignored(String name) {
-        return name.equals(BACKUP) || name.equals(PREFS_FILE) || name.equals("crash_java.txt")
+        return name.equals(BACKUP) || name.equals(BACKUP + SaveBackupTransaction.STAGE_SUFFIX)
+                || name.equals(BACKUP + SaveBackupTransaction.PREVIOUS_SUFFIX)
+                || name.equals(PREFS_FILE) || name.equals("crash_java.txt")
                 || name.equals("diagnostico.txt");
     }
 
@@ -901,19 +903,12 @@ public class SaveButton {
     }
 
     private static void backup(Activity a) throws Exception {
-        File root = backupRoot(a);
-        deleteAll(root);
-        File[] src = live(a);
-        for (int i = 0; i < src.length; i++) {
-            File dst = new File(root, NAMES[i]);
-            dst.mkdirs();
-            copy(src[i], dst);
-        }
+        SaveBackupTransaction.write(backupRoot(a), live(a), NAMES, SaveButton::ignored);
     }
 
     private static void restore(final Activity a) throws Exception {
-        File root = backupRoot(a);
-        if (!root.exists()) {
+        File root = SaveBackupTransaction.readable(backupRoot(a), NAMES);
+        if (root == null) {
             toast(a, "Nenhum save guardado");
             return;
         }
@@ -976,5 +971,136 @@ public class SaveButton {
 
     private static void toast(Activity a, String msg) {
         Toast.makeText(a, msg, Toast.LENGTH_LONG).show();
+    }
+}
+
+final class SaveBackupTransaction {
+    interface Skip { boolean name(String value); }
+    static final String STAGE_SUFFIX = ".writing";
+    static final String PREVIOUS_SUFFIX = ".previous";
+
+    static java.io.File previous(java.io.File root) {
+        return new java.io.File(root.getParentFile(), root.getName() + PREVIOUS_SUFFIX);
+    }
+
+    // A restart between renames can leave only the previous complete copy.
+    static java.io.File readable(java.io.File root, String[] names) {
+        if (hasFolders(root, names)) return root;
+        java.io.File old = previous(root);
+        return hasFolders(old, names) ? old : null;
+    }
+
+    private static boolean hasFolders(java.io.File root, String[] names) {
+        if (!root.isDirectory()) return false;
+        for (String name : names)
+            if (!new java.io.File(root, name).isDirectory()) return false;
+        return true;
+    }
+
+    static void write(java.io.File root, java.io.File[] sources, String[] names, Skip skip)
+            throws java.io.IOException {
+        if (sources.length != names.length) throw new IllegalArgumentException();
+        java.io.File stage = new java.io.File(root.getParentFile(), root.getName() + STAGE_SUFFIX);
+        java.io.File old = previous(root);
+        // Never adopt a staged directory left over from an interrupted write.
+        remove(stage);
+        mkdir(stage);
+        try {
+            int files = 0;
+            for (int i = 0; i < sources.length; i++) {
+                java.io.File out = new java.io.File(stage, names[i]);
+                mkdir(out);
+                if (sources[i] != null && sources[i].exists()) {
+                    if (!sources[i].isDirectory()) throw new java.io.IOException("Pasta de save inválida");
+                    files += copyTree(sources[i], out, skip);
+                }
+            }
+            if (files == 0) throw new java.io.IOException("Nenhum arquivo de save encontrado");
+            if (hasFolders(root, names)) {
+                remove(old);
+                if (!root.renameTo(old)) throw new java.io.IOException("Não consegui preservar o backup");
+            } else if (root.exists()) {
+                // Don't remove an unrecognized existing backup.
+                throw new java.io.IOException("Backup antigo incompleto; mantido sem alterações");
+            }
+            if (!stage.renameTo(root)) {
+                if (!root.exists() && old.isDirectory()) old.renameTo(root);
+                throw new java.io.IOException("Não consegui concluir o backup novo");
+            }
+        } finally {
+            if (stage.exists()) {
+                try { remove(stage); } catch (java.io.IOException ignored) { /* Retry on next save. */ }
+            }
+        }
+    }
+
+    private static int copyTree(java.io.File src, java.io.File dest, Skip skip)
+            throws java.io.IOException {
+        int files = 0;
+        for (java.io.File child : entries(src)) {
+            if (skip.name(child.getName())) continue;
+            java.io.File expected = new java.io.File(src.getCanonicalFile(), child.getName());
+            if (!expected.equals(child.getCanonicalFile()))
+                throw new java.io.IOException("Link inesperado na pasta de save");
+            java.io.File out = new java.io.File(dest, child.getName());
+            if (child.isDirectory()) {
+                mkdir(out);
+                files += copyTree(child, out, skip);
+            } else if (child.isFile()) {
+                copyFile(child, out);
+                files++;
+            } else {
+                throw new java.io.IOException("Arquivo de save indisponível");
+            }
+        }
+        return files;
+    }
+
+    private static void copyFile(java.io.File src, java.io.File dst) throws java.io.IOException {
+        java.security.MessageDigest digest = sha256();
+        try (java.io.FileInputStream in = new java.io.FileInputStream(src);
+                java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+            byte[] buf = new byte[8192];
+            for (int n; (n = in.read(buf)) != -1;) {
+                digest.update(buf, 0, n);
+                out.write(buf, 0, n);
+            }
+            out.getFD().sync();
+        }
+        byte[] expected = digest.digest();
+        if (!java.util.Arrays.equals(expected, hash(dst)) || !java.util.Arrays.equals(expected, hash(src)))
+            throw new java.io.IOException("Um arquivo de save mudou durante a cópia");
+    }
+
+    private static java.security.MessageDigest sha256() {
+        try { return java.security.MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException e) { throw new AssertionError(e); }
+    }
+
+    private static byte[] hash(java.io.File f) throws java.io.IOException {
+        java.security.MessageDigest digest = sha256();
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[8192];
+            for (int n; (n = in.read(buf)) != -1;) digest.update(buf, 0, n);
+        }
+        return digest.digest();
+    }
+
+    private static java.io.File[] entries(java.io.File f) throws java.io.IOException {
+        java.io.File[] children = f.listFiles();
+        if (children == null) throw new java.io.IOException("Não consegui ler a pasta de save");
+        return children;
+    }
+
+    private static void mkdir(java.io.File f) throws java.io.IOException {
+        if (!f.mkdir()) throw new java.io.IOException("Não consegui preparar a cópia de save");
+    }
+
+    private static void remove(java.io.File f) throws java.io.IOException {
+        if (!f.exists()) return;
+        if (!f.getCanonicalFile().equals(new java.io.File(f.getParentFile().getCanonicalFile(), f.getName())))
+            throw new java.io.IOException("Pasta de backup inesperada; mantida sem alterações");
+        if (f.isDirectory()) for (java.io.File c : entries(f)) remove(c);
+        if (!f.delete()) throw new java.io.IOException("Não consegui limpar uma cópia temporária");
     }
 }
